@@ -57,11 +57,26 @@ object OnboardingIntegration {
 
     internal fun finalizeOnboarding(player: ServerPlayer, kitId: String, spawnId: String): Boolean {
         if (hasCompletedOnboarding(player)) return false
-        recordStartingKit(player, kitId)
-        recordStartingSite(player, spawnId)
-        player.persistentData.putBoolean(ONBOARDING_COMPLETE_TAG, true)
-        MinecraftForge.EVENT_BUS.post(PlayerStartFinalizedEvent(player, kitId, spawnId))
+        val kitChanged = getStartingKit(player) != kitId
+        val siteChanged = getStartingSite(player) != spawnId
+        val data = player.persistentData
+        data.putString(STARTING_KIT_TAG, kitId)
+        data.putString(STARTING_SITE_TAG, spawnId)
+        data.putBoolean(ONBOARDING_COMPLETE_TAG, true)
+        // Listeners may re-enter or throw. The durable guard and both values must already
+        // be visible, and one listener failure must not skip the remaining notifications.
+        if (kitChanged) publish(PlayerStartingKitSelectedEvent(player, kitId))
+        if (siteChanged) publish(PlayerStartingSpawnSelectedEvent(player, spawnId))
+        publish(PlayerStartFinalizedEvent(player, kitId, spawnId))
         return true
+    }
+
+    private fun publish(event: PlayerEvent) {
+        try {
+            MinecraftForge.EVENT_BUS.post(event)
+        } catch (failure: Exception) {
+            com.mojang.logging.LogUtils.getLogger().error("Committed onboarding notification failed: {}", event.javaClass.simpleName, failure)
+        }
     }
 
     internal fun copyPersistentState(from: ServerPlayer, to: ServerPlayer) {

@@ -19,6 +19,7 @@ import net.minecraftforge.event.entity.living.LivingDeathEvent
 import net.minecraftforge.event.entity.player.EntityItemPickupEvent
 import net.minecraftforge.event.entity.player.PlayerEvent
 import net.minecraftforge.event.entity.player.PlayerSetSpawnEvent
+import net.minecraftforge.event.server.ServerStoppedEvent
 import net.minecraftforge.eventbus.api.EventPriority
 import net.minecraftforge.eventbus.api.SubscribeEvent
 import net.minecraftforge.fml.common.Mod
@@ -77,6 +78,12 @@ object PersonalRespawnEvents {
             RecoveryRecordData.get(event.server).retireEmpty(event.server)
             MarkerRetirements.get(event.server).process(event.server)
         }
+    }
+
+    @JvmStatic
+    @SubscribeEvent
+    fun onServerStopped(event: ServerStoppedEvent) {
+        RespawnTaskScheduler.clear(event.server)
     }
 
     @JvmStatic

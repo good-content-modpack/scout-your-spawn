@@ -107,7 +107,6 @@ object ServerEvents {
     @JvmStatic
     @SubscribeEvent
     fun onClone(event: PlayerEvent.Clone) {
-        if (!event.isWasDeath) return
         val original = event.original as? ServerPlayer ?: return
         val cloned = event.entity as? ServerPlayer ?: return
         val selected = original.persistentData.getString(KitApplicator.SELECTED_CLASS_TAG)
@@ -116,7 +115,6 @@ object ServerEvents {
         }
         PersonalRespawnService.copyRespawnPoint(original, cloned)
         OnboardingIntegration.copyPersistentState(original, cloned)
-        PersonalRespawnService.scheduleRespawnProtection(cloned)
     }
 
     @JvmStatic

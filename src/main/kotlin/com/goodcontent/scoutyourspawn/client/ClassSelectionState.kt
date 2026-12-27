@@ -2,6 +2,7 @@ package com.goodcontent.scoutyourspawn.client
 
 import com.goodcontent.scoutyourspawn.embark.EmbarkPoolItem
 import com.goodcontent.scoutyourspawn.embark.EmbarkPurchase
+import com.goodcontent.scoutyourspawn.embark.EmbarkPurchaseService
 import com.goodcontent.scoutyourspawn.embark.SelectionMode
 import com.goodcontent.scoutyourspawn.kit.ClassKit
 import kotlin.random.Random
@@ -14,6 +15,10 @@ data class PendingRespawnSelection(
 )
 
 object ClassSelectionState {
+    private const val MAX_EXACT_RANDOMIZE_POINTS = 256
+    private const val MAX_EXACT_RANDOMIZE_STEPS = 131_072L
+    private data class Choice(val item: EmbarkPoolItem?, val previous: Choice?, val items: Int)
+
     var activeInCurrentWorld: Boolean = false
     var selectionMode: SelectionMode = SelectionMode.NONE
     var kits: List<ClassKit> = emptyList()
@@ -42,7 +47,7 @@ object ClassSelectionState {
     fun hasSelectionOptions(): Boolean = when (selectionMode) {
         SelectionMode.NONE -> true
         SelectionMode.CLASS -> kits.isNotEmpty()
-        SelectionMode.EMBARK_POINTS -> pointQuota > 0 && embarkItems.isNotEmpty()
+        SelectionMode.EMBARK_POINTS -> canRandomizeEmbarkPurchases()
         SelectionMode.PROGRESSION -> false
     }
 
@@ -52,14 +57,20 @@ object ClassSelectionState {
             if (quantity > 0) EmbarkPurchase(item.id, quantity) else null
         }
 
-    fun spentEmbarkPoints(): Int =
-        embarkItems.sumOf { item -> (embarkPurchases[item.id] ?: 0) * item.cost }
+    private fun spentEmbarkPointsExact(): Long =
+        embarkItems.sumOf { item -> (embarkPurchases[item.id] ?: 0).toLong() * item.cost }
 
-    fun remainingEmbarkPoints(): Int = pointQuota - spentEmbarkPoints()
+    fun spentEmbarkPoints(): Int = spentEmbarkPointsExact().coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+
+    fun remainingEmbarkPoints(): Int = (pointQuota - spentEmbarkPointsExact())
+        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
 
     fun canPurchase(item: EmbarkPoolItem): Boolean {
         val current = embarkPurchases[item.id] ?: 0
-        return current < item.maxPurchases && remainingEmbarkPoints() >= item.cost
+        val usedGrants = embarkPurchases.values.sumOf { it.toLong() }
+        val usedItems = embarkItems.sumOf { (embarkPurchases[it.id] ?: 0).toLong() * it.count }
+        return current < item.maxPurchases && validItem(item) && remainingEmbarkPoints() >= item.cost &&
+            usedGrants < EmbarkPurchaseService.MAX_MATERIALIZED_GRANTS && usedItems + item.count <= EmbarkPurchaseService.MAX_GRANTED_ITEMS
     }
 
     fun addEmbarkPurchase(item: EmbarkPoolItem) {
@@ -76,57 +87,84 @@ object ClassSelectionState {
         }
     }
 
-    fun canRandomizeEmbarkPurchases(): Boolean =
-        pointQuota > 0 && embarkItems.any { item -> item.cost in 1..pointQuota && item.maxPurchases > 0 }
+    private fun validItem(item: EmbarkPoolItem): Boolean = item.id.isNotBlank() &&
+        item.id.length <= EmbarkPurchaseService.MAX_SELECTION_ID_LENGTH && item.cost > 0 &&
+        item.count in 1..EmbarkPurchaseService.MAX_GRANTED_ITEMS && item.maxPurchases > 0
+
+    private fun quantityLimit(item: EmbarkPoolItem, points: Int, grants: Int, items: Int): Int =
+        if (!validItem(item)) 0 else minOf(item.maxPurchases, points / item.cost, grants, items / item.count)
+
+    fun canRandomizeEmbarkPurchases(): Boolean = pointQuota > 0 && embarkItems.any { validItem(it) && it.cost <= pointQuota }
 
     fun randomizeEmbarkPurchases(random: Random = Random.Default): Int {
         embarkPurchases.clear()
         if (!canRandomizeEmbarkPurchases()) return 0
+        val grantLimit = EmbarkPurchaseService.MAX_MATERIALIZED_GRANTS
+        val itemLimit = EmbarkPurchaseService.MAX_GRANTED_ITEMS
+        val candidates = embarkItems.filter { validItem(it) && it.cost <= pointQuota }.distinctBy { it.id }.shuffled(random)
+        val units = candidates.sumOf { quantityLimit(it, pointQuota, grantLimit, itemLimit).toLong() }
+        if (pointQuota > MAX_EXACT_RANDOMIZE_POINTS || units * pointQuota > MAX_EXACT_RANDOMIZE_STEPS) {
+            // Large or densely populated custom budgets use a bounded random fill instead
+            // of allocating or iterating in proportion to the configured point quota.
+            var points = pointQuota
+            var grants = grantLimit
+            var items = itemLimit
+            for (item in candidates) {
+                val quantity = quantityLimit(item, points, grants, items)
+                if (quantity == 0) continue
+                embarkPurchases[item.id] = quantity
+                points -= quantity * item.cost
+                grants -= quantity
+                items -= quantity * item.count
+                if (points == 0 || grants == 0 || items == 0) break
+            }
+            return pointQuota - points
+        }
 
-        val units = embarkItems
-            .flatMap { item -> List(item.maxPurchases) { item } }
-            .filter { item -> item.cost in 1..pointQuota }
-            .shuffled(random)
-
-        val paths = arrayOfNulls<List<EmbarkPoolItem>>(pointQuota + 1)
-        paths[0] = emptyList()
-
-        units.forEach { item ->
-            for (spent in pointQuota - item.cost downTo 0) {
-                val path = paths[spent] ?: continue
-                val nextSpent = spent + item.cost
-                if (paths[nextSpent] == null || random.nextBoolean()) {
-                    paths[nextSpent] = path + item
+        val paths = arrayOfNulls<Choice>(pointQuota + 1)
+        paths[0] = Choice(null, null, 0)
+        for (item in candidates) {
+            repeat(quantityLimit(item, pointQuota, grantLimit, itemLimit)) {
+                for (spent in pointQuota - item.cost downTo 0) {
+                    val previous = paths[spent] ?: continue
+                    val grantedItems = previous.items + item.count
+                    if (grantedItems > itemLimit) continue
+                    val nextSpent = spent + item.cost
+                    val existing = paths[nextSpent]
+                    if (existing == null || grantedItems < existing.items || (grantedItems == existing.items && random.nextBoolean())) {
+                        paths[nextSpent] = Choice(item, previous, grantedItems)
+                    }
                 }
             }
         }
-
         val targetSpend = (pointQuota downTo 1).firstOrNull { paths[it] != null } ?: return 0
-        paths[targetSpend].orEmpty()
-            .groupingBy { item -> item.id }
-            .eachCount()
-            .forEach { (itemId, quantity) -> embarkPurchases[itemId] = quantity }
-
+        var choice = paths[targetSpend]
+        while (choice != null) {
+            val item = choice.item ?: break
+            embarkPurchases[item.id] = (embarkPurchases[item.id] ?: 0) + 1
+            choice = choice.previous
+        }
         return targetSpend
     }
 
     fun reconcileEmbarkPurchases() {
         val poolById = embarkItems.associateBy { it.id }
+        var points = pointQuota.coerceAtLeast(0)
+        var grants = EmbarkPurchaseService.MAX_MATERIALIZED_GRANTS
+        var items = EmbarkPurchaseService.MAX_GRANTED_ITEMS
         val iterator = embarkPurchases.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            val poolItem = poolById[entry.key]
-            if (poolItem == null || entry.value <= 0) {
+            val item = poolById[entry.key]
+            val quantity = if (item == null) 0 else minOf(entry.value, quantityLimit(item, points, grants, items))
+            if (quantity <= 0 || item == null) {
                 iterator.remove()
-            } else if (entry.value > poolItem.maxPurchases) {
-                entry.setValue(poolItem.maxPurchases)
+                continue
             }
-        }
-
-        while (remainingEmbarkPoints() < 0 && embarkPurchases.isNotEmpty()) {
-            val lastSelected = embarkPurchases.keys.last()
-            val poolItem = poolById[lastSelected] ?: break
-            removeEmbarkPurchase(poolItem)
+            entry.setValue(quantity)
+            points -= quantity * item.cost
+            grants -= quantity
+            items -= quantity * item.count
         }
     }
 

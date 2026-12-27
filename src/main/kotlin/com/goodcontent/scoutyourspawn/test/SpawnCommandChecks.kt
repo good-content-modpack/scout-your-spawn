@@ -2,6 +2,7 @@ package com.goodcontent.scoutyourspawn.test
 
 import com.goodcontent.scoutyourspawn.integration.OnboardingIntegration
 import com.goodcontent.scoutyourspawn.respawn.PersonalRespawnService
+import com.goodcontent.scoutyourspawn.respawn.RecoveryCache
 import com.goodcontent.scoutyourspawn.respawn.RecoveryRecordData
 import com.goodcontent.scoutyourspawn.respawn.RespawnMarker
 import com.mojang.authlib.GameProfile
@@ -87,6 +88,20 @@ internal fun verifySpawnCommands(helper: GameTestHelper) {
         val own = record(first)
         own.inventories.single()[1] = ItemStack(Items.EMERALD, 3)
         val other = record(second)
+        helper.setBlock(feet.above(2), Blocks.AIR)
+        helper.setBlock(feet, RecoveryCache.BLOCK.get())
+        (level.getBlockEntity(pos) as RecoveryCache.CacheEntity).identify(other.id, 0)
+        try {
+            helper.setBlock(feet.below(), Blocks.AIR)
+            val before = first.position()
+            run("tp SpawnAdminA", false)
+            helper.assertTrue(first.position() == before, "A recovery cache cannot replace the required marker support")
+            run("marker repair SpawnAdminA")
+            run("tp SpawnAdminA")
+            helper.assertTrue(first.blockPosition() == pos.above(), "A supported recovery cache permits standing one block higher")
+        } finally {
+            helper.setBlock(feet, Blocks.AIR)
+        }
         val uncertain = record(first)
         uncertain.beginAudit(listOf(RecoveryRecordData.AuditSlot("inventory:0", ItemStack(Items.GOLD_INGOT))), 1L)
         run("status SpawnAdminA")

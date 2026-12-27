@@ -134,14 +134,27 @@ object BetterSpawnsGameTests {
         helper.assertBlockPresent(Blocks.STONE, feet.above())
         helper.assertBlockPresent(RespawnMarker.BLOCK.get(), feet.below())
         val cache = level.getBlockEntity(pos) as RecoveryCache.CacheEntity
+        val data = RecoveryRecordData.get(level.server)
+        val first = requireNotNull(data.records[requireNotNull(cache.recoveryId)])
+        first.beginAudit(listOf(RecoveryRecordData.AuditSlot("fixture:0", ItemStack(Items.DIAMOND, 1))), level.gameTime)
         helper.assertTrue(cache.removeItem(0, 64).count == 1, "Second Scout must preserve the first inventory")
-        RecoveryRecordData.get(level.server).retireEmpty(level.server)
-        helper.assertTrue(cache.removeItem(0, 64).count == 2, "Second inventory must open at the same marker")
+        cache.identify(UUID.randomUUID(), 0)
+        val hopperInput = ItemStack(Items.EMERALD, 3)
+        val handler = net.minecraftforge.items.wrapper.InvWrapper(cache)
+        helper.assertTrue(ItemStack.matches(handler.insertItem(0, hopperInput, false), hopperInput),
+            "A shell without backing SavedData must return an entire automation deposit")
+        data.retireEmpty(level.server)
+        helper.assertTrue(data.records[first.id]?.unresolved() == true && first.id !in data.emptied,
+            "Advancing the shell must not erase an unresolved debit audit or issue a receipt")
+        val second = requireNotNull(cache.recoveryId)
+        cache.identify(second, 99)
+        cache.onLoad()
+        helper.assertTrue(cache.removeItem(0, 64).count == 2, "A stale page must rebind the second inventory at the same marker")
         helper.succeed()
     }
 
     @JvmStatic
-    @GameTest(template = "empty")
+    @GameTest(template = "tall")
     fun deathScoutUsesIsolatedMarkerWithoutBlockingSharedRespawn(helper: GameTestHelper) {
         // Clear the entire nearby support band, independent of the generated terrain.
         val feet = BlockPos(4, 32, 4)

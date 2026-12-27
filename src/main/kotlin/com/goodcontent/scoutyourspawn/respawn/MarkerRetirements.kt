@@ -6,11 +6,13 @@ import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.NbtIo
 import net.minecraft.nbt.Tag
+import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.MinecraftServer
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.saveddata.SavedData
 import net.minecraft.world.level.storage.LevelResource
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.UUID
 
 /** Only coordinates explicitly vacated by a committed relocation are candidates. */
@@ -24,8 +26,11 @@ internal class MarkerRetirements : SavedData() {
         if (pending.isEmpty() || server.overworld().gameTime < retryAfter) return
         val loaded = pending.mapNotNull { point ->
             val level = PersonalRespawnService.resolveLevel(server, point.dim) ?: return@mapNotNull null
-            val pos = BlockPos(point.x, point.y - 1, point.z)
-            if (level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) == null) null else Triple(point, level, pos)
+            val feet = BlockPos(point.x, point.y, point.z)
+            if (!level.isInWorldBounds(feet)) return@mapNotNull null
+            val pos = feet.below()
+            if (!level.isInWorldBounds(pos) || level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) == null) null
+            else Triple(point, level, pos)
         }
         if (loaded.isEmpty()) return
         // Include legacy/offline owners, not just players observed since this mod update.
@@ -46,14 +51,7 @@ internal class MarkerRetirements : SavedData() {
     private fun retainedSites(server: MinecraftServer): Set<PersonalRespawnPoint> {
         val online = server.playerList.players.associateBy { it.uuid }
         val sites = online.values.mapNotNull { PersonalRespawnService.retainedMarker(it.persistentData) }.toMutableSet()
-        Files.newDirectoryStream(server.getWorldPath(LevelResource.PLAYER_DATA_DIR), "*.dat").use { paths ->
-            for (path in paths) {
-                val id = UUID.fromString(path.fileName.toString().removeSuffix(".dat"))
-                if (id in online) continue // Live assignments supersede the last disk save.
-                val data = NbtIo.readCompressed(path.toFile()).getCompound("ForgeData")
-                PersonalRespawnService.retainedMarker(data)?.let(sites::add)
-            }
-        }
+        sites += retainedOfflineMarkers(server.getWorldPath(LevelResource.PLAYER_DATA_DIR), online.keys)
         return sites
     }
 
@@ -71,8 +69,28 @@ internal class MarkerRetirements : SavedData() {
 
         internal fun load(tag: CompoundTag) = MarkerRetirements().apply {
             val entries = tag.getList("Pending", Tag.TAG_COMPOUND.toInt())
-            for (i in 0 until entries.size) entries.getCompound(i).let {
-                pending.add(PersonalRespawnPoint(it.getString("Dimension"), it.getInt("X"), it.getInt("Y"), it.getInt("Z")))
+            for (i in 0 until entries.size) entries.getCompound(i).let { entry ->
+                val dimension = entry.getString("Dimension")
+                if (dimension.isNotBlank() && !ResourceLocation.tryParse(dimension)?.path.isNullOrEmpty() &&
+                    listOf("X", "Y", "Z").all { entry.contains(it, Tag.TAG_INT.toInt()) }) {
+                    pending.add(PersonalRespawnPoint(dimension, entry.getInt("X"), entry.getInt("Y"), entry.getInt("Z")))
+                }
+            }
+        }
+
+        internal fun retainedOfflineMarkers(directory: Path, online: Set<UUID>): Set<PersonalRespawnPoint> = buildSet {
+            Files.newDirectoryStream(directory, "*.dat").use { paths ->
+                for (path in paths) {
+                    val basename = path.fileName.toString().removeSuffix(".dat")
+                    val id = try { UUID.fromString(basename) } catch (_: IllegalArgumentException) { continue }
+                    if (id.toString() != basename || id in online) continue
+                    // Fail closed if a real player's saved data is unreadable.
+                    val saved = NbtIo.readCompressed(path.toFile())
+                    check(!saved.contains("ForgeData") || saved.contains("ForgeData", Tag.TAG_COMPOUND.toInt())) {
+                        "Invalid ForgeData for offline player $id"
+                    }
+                    PersonalRespawnService.retainedMarker(saved.getCompound("ForgeData"))?.let(::add)
+                }
             }
         }
     }

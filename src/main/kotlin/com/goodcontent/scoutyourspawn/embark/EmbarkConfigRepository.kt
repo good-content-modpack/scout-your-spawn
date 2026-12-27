@@ -21,7 +21,9 @@ object EmbarkConfigRepository {
     private var cached: EmbarkSettings? = null
 
     fun parse(json: String): EmbarkSettings = try {
-        normalize(gson.fromJson(json, EmbarkConfigFile::class.java) ?: EmbarkConfigFile())
+        normalize(requireNotNull(gson.fromJson(json, EmbarkConfigFile::class.java)) {
+            "Expected a JSON object at ${embarkPath()}"
+        })
     } catch (exception: JsonSyntaxException) {
         throw IllegalArgumentException("Invalid JSON syntax at ${embarkPath()}: ${exception.message}", exception)
     }
@@ -56,6 +58,9 @@ object EmbarkConfigRepository {
 
         settings.items.forEachIndexed { index, item ->
             require(item.id.isNotBlank()) { "Embark item #${index + 1} must have a non-blank id" }
+            require(item.id.length <= EmbarkPurchaseService.MAX_SELECTION_ID_LENGTH) {
+                "Embark item #${index + 1} has an id longer than ${EmbarkPurchaseService.MAX_SELECTION_ID_LENGTH} characters"
+            }
             require(item.title.isNotBlank()) { "Embark item '${item.id}' must have a non-blank title" }
             require(runCatching { KitItemStackFactory.parse(item.item) }.isSuccess) {
                 "Embark item '${item.id}' has an invalid item spec '${item.item}'"
@@ -74,7 +79,8 @@ object EmbarkConfigRepository {
     private fun normalize(file: EmbarkConfigFile): EmbarkSettings {
         val mode = SelectionMode.parse(file.mode)
         val pointQuota = file.pointQuota ?: 12
-        val items = file.items.orEmpty().mapIndexed { index, item ->
+        val items = file.items.orEmpty().mapIndexed { index, entry ->
+            val item = requireNotNull(entry) { "Expected an object for embark item #${index + 1} at ${embarkPath()}" }
             val id = item.id?.trim().orEmpty()
             EmbarkPoolItem(
                 id = id,
@@ -114,7 +120,7 @@ object EmbarkConfigRepository {
     private data class EmbarkConfigFile(
         val mode: String? = null,
         val pointQuota: Int? = null,
-        val items: List<EmbarkPoolItemFile>? = null
+        val items: List<EmbarkPoolItemFile?>? = null
     )
 
     private data class EmbarkPoolItemFile(

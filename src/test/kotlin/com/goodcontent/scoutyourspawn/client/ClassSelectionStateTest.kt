@@ -157,6 +157,32 @@ class ClassSelectionStateTest {
         assertEquals(2, ClassSelectionState.remainingEmbarkPoints())
     }
 
+    @Test
+    fun randomizeBoundsHugeBudgetsAndMultiplicitiesWithoutExpandingUnaffordableItems() {
+        val state = ClassSelectionState
+        state.selectionMode = SelectionMode.EMBARK_POINTS
+        state.pointQuota = Int.MAX_VALUE
+        state.embarkItems = listOf(poolItem("large", cost = 1, maxPurchases = Int.MAX_VALUE))
+        assertEquals(256, state.randomizeEmbarkPurchases(Random(11)))
+        assertEquals(256, state.selectedEmbarkPurchases().single().quantity)
+        state.pointQuota = 12
+        state.embarkItems = listOf(poolItem("unaffordable", cost = 13, maxPurchases = Int.MAX_VALUE))
+        assertFalse(state.hasSelectionOptions())
+        assertEquals(0, state.randomizeEmbarkPurchases(Random(11)))
+    }
+
+    @Test
+    fun reconcileRejectsPriceOverflowWithoutRetainingAnImpossibleCart() {
+        val state = ClassSelectionState
+        state.pointQuota = 12
+        state.embarkItems = listOf(poolItem("changed", cost = 1_500_000_000, maxPurchases = Int.MAX_VALUE))
+        state.embarkPurchases["changed"] = 2
+        assertTrue(state.remainingEmbarkPoints() < 0)
+        state.reconcileEmbarkPurchases()
+        assertTrue(state.selectedEmbarkPurchases().isEmpty())
+        assertEquals(12, state.remainingEmbarkPoints())
+    }
+
     private fun poolItem(
         id: String = "logs",
         cost: Int = 1,

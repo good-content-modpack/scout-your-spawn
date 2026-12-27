@@ -11,22 +11,39 @@ def verifyNativeDiagnostics = { String text ->
     if (failures) throw new GradleException('Native GameTest ERROR/FATAL requires diagnosis: ' + failures.join('\n'))
 }
 
-def verifyNativeDirectory = { File candidate ->
-    def directory = candidate.canonicalFile
-    def root = layout.buildDirectory.dir('gametest').get().asFile.canonicalFile
-    if (directory.parentFile != root || !(directory.name ==~ /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/))
-        throw new GradleException('Native fixture must be an isolated build/gametest/UUID directory, never an operator input: ' + directory)
+def verifyNativeDirectory = { File candidate, File buildRoot = layout.buildDirectory.get().asFile ->
+    def root = new File(buildRoot.canonicalFile, 'gametest')
+    if (root.canonicalFile != root)
+        throw new GradleException('Native fixture root must not be redirected: ' + root)
+    def requested = candidate.toPath().toAbsolutePath().normalize().toFile()
+    def directory = requested.canonicalFile
+    if (directory != requested || directory.parentFile != root || !(directory.name ==~ /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/))
+        throw new GradleException('Native fixture must be an isolated build/gametest/UUID directory, never an operator input: ' + requested)
     directory
 }
 // ForgeGradle populates JavaExec.workingDir later than doFirst; read its authoritative RunConfig.
 def configuredNativeDirectory = {
     verifyNativeDirectory(project.file(minecraft.runs.getByName('gameTestServer').workingDirectory))
 }
-if (configuredNativeDirectory().exists())
+if (!java.nio.file.Files.notExists(configuredNativeDirectory().toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
     throw new GradleException('Native fixture UUID already exists; retain it and start a new invocation')
+
+def rejectRedirectedChildren = { File directory ->
+    if (['gameteststructures', 'server.properties', 'logs'].any { java.nio.file.Files.isSymbolicLink(directory.toPath().resolve(it)) })
+        throw new GradleException('Native GameTest fixture has redirected input/output paths: ' + directory)
+}
+tasks.named('syncGameTestStructures').configure {
+    doFirst {
+        def directory = configuredNativeDirectory()
+        rejectRedirectedChildren(directory)
+        if (destinationDir.toPath().toAbsolutePath().normalize() != directory.toPath().resolve('gameteststructures'))
+            throw new GradleException('Native structure copy is not confined to the configured fixture')
+    }
+}
 tasks.matching { it.name == 'runGameTestServer' }.configureEach {
     doFirst {
         def directory = configuredNativeDirectory()
+        rejectRedirectedChildren(directory)
         prepareNativeProperties(new File(directory, 'server.properties'))
         logger.lifecycle('Native GameTest RunConfig workingDirectory=' + directory)
     }
@@ -51,6 +68,18 @@ tasks.register('verifyNativeGameTestFixtureGuard') {
             if (!rejected) throw new GradleException('Native directory guard accepted an operator/nonfixture path')
         }
         def properties = layout.buildDirectory.file('native-fixture-guard/' + UUID.randomUUID() + '/server.properties').get().asFile
+        def fakeBuild = new File(properties.parentFile, 'build').toPath()
+        def operator = new File(properties.parentFile, 'operator').toPath()
+        java.nio.file.Files.createDirectories(fakeBuild)
+        java.nio.file.Files.createDirectories(operator)
+        def fakeRoot = fakeBuild.resolve('gametest')
+        java.nio.file.Files.createSymbolicLink(fakeRoot, operator)
+        def attempt = UUID.randomUUID().toString()
+        boolean rejectedRedirect = false
+        try { verifyNativeDirectory(fakeRoot.resolve(attempt).toFile(), fakeBuild.toFile()) }
+        catch (GradleException expected) { rejectedRedirect = true }
+        if (!rejectedRedirect || !java.nio.file.Files.notExists(operator.resolve(attempt)))
+            throw new GradleException('Native directory guard accepted a redirected build/gametest root')
         prepareNativeProperties(properties)
         if (!properties.isFile() || !properties.readLines().every { !it || it.startsWith('#') })
             throw new GradleException('Fresh settings must exist without overriding native defaults')
@@ -65,7 +94,7 @@ tasks.register('verifyNativeGameTestFixtureGuard') {
             try { verifyNativeDiagnostics(invalid) } catch (GradleException expected) { rejected = true }
             if (!rejected) throw new GradleException('Native diagnostic guard accepted synthetic failure')
         }
-        logger.lifecycle('Native fixture guard: isolated UUID + absent/defaults + preserve-existing + ERROR/FATAL negative controls PASS')
+        logger.lifecycle('Native fixture guard: isolated UUID + redirected root + absent/defaults + preserve-existing + ERROR/FATAL negative controls PASS')
     }
 }
 tasks.matching { it.name == 'verifyFast' }.configureEach { dependsOn('verifyNativeGameTestFixtureGuard') }

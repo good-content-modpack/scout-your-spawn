@@ -8,6 +8,23 @@ import kotlin.test.assertTrue
 
 class EmbarkConfigRepositoryTest {
     @Test
+    fun rejectsMissingRootAndNullablePoolEntries() {
+        for (input in listOf("", "  ", "null")) {
+            val failure = assertFailsWith<IllegalArgumentException> { EmbarkConfigRepository.parse(input) }
+            assertTrue(failure.message.orEmpty().contains("embark.json"))
+        }
+        val entry = assertFailsWith<IllegalArgumentException> { EmbarkConfigRepository.parse("""{"items":[null]}""") }
+        assertTrue(entry.message.orEmpty().contains("item #1"))
+    }
+
+    @Test
+    fun selectionIdsRespectPacketLimit() {
+        fun data(length: Int) = EmbarkSettings(SelectionMode.EMBARK_POINTS, 12,
+            listOf(EmbarkPoolItem("a".repeat(length), "Example", null, "", "minecraft:stick", 1, 1, 1, null)))
+        assertEquals(128, EmbarkConfigRepository.validate(data(128)).items.single().id.length)
+        assertFailsWith<IllegalArgumentException> { EmbarkConfigRepository.validate(data(129)) }
+    }
+    @Test
     fun bundledFallbackDisablesSelectionAndContainsNoTechBypass() {
         val json = EmbarkConfigRepository::class.java
             .getResourceAsStream("/data/scout_your_spawn/embark/embark.json")!!

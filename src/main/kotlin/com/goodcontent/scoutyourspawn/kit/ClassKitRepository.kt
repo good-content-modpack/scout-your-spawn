@@ -1,6 +1,7 @@
 package com.goodcontent.scoutyourspawn.kit
 
 import com.goodcontent.scoutyourspawn.ClassSelectorMod
+import com.goodcontent.scoutyourspawn.embark.EmbarkPurchaseService
 import com.google.gson.Gson
 import com.google.gson.JsonSyntaxException
 import net.minecraftforge.fml.loading.FMLPaths
@@ -18,7 +19,22 @@ object ClassKitRepository {
     private var cached: List<ClassKit> = emptyList()
 
     fun parse(json: String): List<ClassKit> = try {
-        gson.fromJson(json, Array<ClassKit>::class.java)?.toList() ?: emptyList()
+        val input: Array<out KitFile?> = requireNotNull(gson.fromJson(json, Array<KitFile>::class.java)) {
+            "Expected a class kit array at ${kitsPath()}"
+        }
+        input.mapIndexed { kitIndex, entry ->
+            val where = "class kit #${kitIndex + 1} at ${kitsPath()}"
+            val kit = requireNotNull(entry) { "Expected an object for $where" }
+            val id = requireNotNull(kit.id) { "Missing id for $where" }
+            val items = requireNotNull(kit.items) { "Missing items for $where" }.mapIndexed { itemIndex, raw ->
+                val item = requireNotNull(raw) { "Expected item #${itemIndex + 1} for $where" }
+                KitItem(requireNotNull(item.item) { "Missing item spec for item #${itemIndex + 1} of $where" },
+                    count = item.count ?: 1, slot = item.slot)
+            }
+            ClassKit(id, requireNotNull(kit.title) { "Missing title for $where" },
+                requireNotNull(kit.blurb) { "Missing blurb for $where" },
+                requireNotNull(kit.description) { "Missing description for $where" }, items)
+        }
     } catch (exception: JsonSyntaxException) {
         throw IllegalArgumentException("Invalid JSON syntax at ${kitsPath()}: ${exception.message}", exception)
     }
@@ -41,6 +57,9 @@ object ClassKitRepository {
         require(ids.size == ids.toSet().size) { "Duplicate class kit ids found: $ids" }
 
         kits.forEach { kit ->
+            require(kit.id.length <= EmbarkPurchaseService.MAX_SELECTION_ID_LENGTH) {
+                "Class kit id must not exceed ${EmbarkPurchaseService.MAX_SELECTION_ID_LENGTH} characters"
+            }
             require(kit.title.isNotBlank()) { "Class kit '${kit.id}' must have a non-blank title" }
             require(kit.blurb.isNotBlank()) { "Class kit '${kit.id}' must have a non-blank blurb" }
             require(kit.description.isNotBlank()) { "Class kit '${kit.id}' must have a non-blank description" }
@@ -73,6 +92,10 @@ object ClassKitRepository {
             }
         }
     }
+
+    private data class KitFile(val id: String?, val title: String?, val blurb: String?,
+                               val description: String?, val items: List<ItemFile?>?)
+    private data class ItemFile(val item: String?, val count: Int?, val slot: String?)
 
     private fun kitsPath(): Path {
         val configRoot = FMLPaths.CONFIGDIR.get() ?: Paths.get("config")

@@ -76,6 +76,13 @@ object RecoveryCache {
             private set
         fun identify(id: UUID, index: Int) { recoveryId = id; page = index; setChanged() }
 
+        internal fun clearBinding(expected: UUID) {
+            if (recoveryId != expected) return
+            recoveryId = null
+            page = -1
+            setChanged()
+        }
+
         private val openers = object : ContainerOpenersCounter() {
             override fun onOpen(level: Level, pos: BlockPos, state: BlockState) {
                 level.setBlock(pos, state.setValue(BlockStateProperties.OPEN, true), Block.UPDATE_CLIENTS)
@@ -102,16 +109,21 @@ object RecoveryCache {
 
         private fun inventory(): NonNullList<ItemStack>? {
             val serverLevel = level as? ServerLevel ?: return null
-            val id = recoveryId ?: return null
-            val record = RecoveryRecordData.get(serverLevel.server).records[id] ?: return null
-            if (record.dimension != serverLevel.dimension().location().toString() ||
-                record.pages.getOrNull(page) != blockPos) return null
-            return record.inventories.getOrNull(page)
+            if (isRemoved || recoveryId == null) return null
+            return RecoveryRecordData.get(serverLevel.server)
+                .boundItems(serverLevel.dimension().location().toString(), blockPos, recoveryId, page)
+        }
+
+        override fun onLoad() {
+            super.onLoad()
+            val serverLevel = level as? ServerLevel ?: return
+            RecoveryRecordData.get(serverLevel.server).repairBinding(this, serverLevel.dimension().location().toString())
         }
         override fun canOpen(player: Player): Boolean = inventory() != null && super.canOpen(player)
         override fun getDefaultName(): Component = Component.translatable("container.scout_your_spawn.recovery_cache")
         override fun createMenu(id: Int, inventory: Inventory): AbstractContainerMenu = ChestMenu.sixRows(id, inventory, this)
         override fun getContainerSize(): Int = 54
+        override fun canPlaceItem(slot: Int, stack: ItemStack): Boolean = inventory()?.let { slot in it.indices } == true
         override fun isEmpty(): Boolean = inventory()?.all(ItemStack::isEmpty) ?: true
         override fun getItem(slot: Int): ItemStack = inventory()?.getOrNull(slot) ?: ItemStack.EMPTY
         override fun removeItem(slot: Int, amount: Int): ItemStack = inventory()?.let {
@@ -122,6 +134,7 @@ object RecoveryCache {
         } ?: ItemStack.EMPTY
         override fun setItem(slot: Int, stack: ItemStack) {
             val contents = inventory() ?: return // never store a second local copy
+            if (slot !in contents.indices) return
             contents[slot] = stack
             setChanged()
         }
@@ -141,7 +154,7 @@ object RecoveryCache {
         override fun load(tag: CompoundTag) {
             super.load(tag)
             recoveryId = if (tag.hasUUID("RecoveryId")) tag.getUUID("RecoveryId") else null
-            page = tag.getInt("Page")
+            page = if (tag.contains("Page", net.minecraft.nbt.Tag.TAG_INT.toInt())) tag.getInt("Page") else -1
         }
         override fun saveAdditional(tag: CompoundTag) {
             super.saveAdditional(tag)

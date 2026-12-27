@@ -187,12 +187,15 @@ object DeathScoutIntegration {
         restoreWatchFlight(player)
     }
 
-    private fun sendWatch(player: ServerPlayer, impulse: Vec3 = Vec3.ZERO, error: String = "") {
+    private fun sendWatch(player: ServerPlayer, impulse: Vec3 = Vec3.ZERO, error: String = ""): Boolean {
         val tag = player.persistentData
+        if (!tag.hasUUID(RecoveryCustody.EPISODE)) return false
+        val episode = tag.getUUID(RecoveryCustody.EPISODE)
         ensureFreeCamera(player)
         ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, ScoutStatusPacket(
-            tag.getUUID(RecoveryCustody.EPISODE), !tag.getBoolean(RecoveryCustody.FAILED), false,
+            episode, !tag.getBoolean(RecoveryCustody.FAILED), false,
             error, tag.getString(RecoveryCustody.LOCATION), true, impulse))
+        return true
     }
 
     // Keep native death/clone callbacks authoritative. Only Shift+K invokes custody,
@@ -326,10 +329,7 @@ object DeathScoutIntegration {
     }
 
     private fun reject(player: ServerPlayer, episode: UUID, message: String, available: Boolean = true) {
-        if (RecoveryCustody.watching(player) && player.isSpectator && player.isAlive) {
-            sendWatch(player, error = message)
-            return
-        }
+        if (RecoveryCustody.watching(player) && player.isSpectator && player.isAlive && sendWatch(player, error = message)) return
         ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
             ScoutStatusPacket(episode, available, false, message,
                 location = player.persistentData.getString(RecoveryCustody.LOCATION)))

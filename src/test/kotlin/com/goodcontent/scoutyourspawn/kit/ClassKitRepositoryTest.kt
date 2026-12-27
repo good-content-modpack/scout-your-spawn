@@ -203,6 +203,22 @@ class ClassKitRepositoryTest {
     }
 
     @Test
+    fun nullableJsonIsCheckedAndAnOmittedCountDefaultsToOne() {
+        val valid = """[{"id":"starter","title":"Starter","blurb":"A","description":"B","items":[{"item":"minecraft:stick"}]}]"""
+        assertEquals(1, ClassKitRepository.validate(ClassKitRepository.parse(valid)).single().items.single().count)
+        val missing = assertFailsWith<IllegalArgumentException> {
+            ClassKitRepository.parse(valid.replace("\"title\":\"Starter\",", ""))
+        }
+        assertTrue(missing.message.orEmpty().contains("Missing title"))
+        assertFailsWith<IllegalArgumentException> { ClassKitRepository.parse("[null]") }
+        assertFailsWith<IllegalArgumentException> { ClassKitRepository.parse(valid.replace("{\"item\":\"minecraft:stick\"}", "null")) }
+        val allowed = valid.replace("\"starter\"", "\"${"a".repeat(128)}\"")
+        assertEquals(128, ClassKitRepository.validate(ClassKitRepository.parse(allowed)).single().id.length)
+        val tooLong = valid.replace("\"starter\"", "\"${"a".repeat(129)}\"")
+        assertFailsWith<IllegalArgumentException> { ClassKitRepository.validate(ClassKitRepository.parse(tooLong)) }
+    }
+
+    @Test
     fun validateRejectsZeroItemCount() {
         val kits = listOf(
             ClassKit(id = "zero", title = "Zero", blurb = "Count", description = "No items", items = listOf(

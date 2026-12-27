@@ -11,6 +11,8 @@ import com.goodcontent.scoutyourspawn.kit.KitApplicator
 import com.goodcontent.scoutyourspawn.network.FinalizeSelectionPacket.Companion.MAX_DIMENSION_ID_LENGTH
 import com.goodcontent.scoutyourspawn.respawn.PersonalRespawnPoint
 import com.goodcontent.scoutyourspawn.respawn.PersonalRespawnService
+import com.goodcontent.scoutyourspawn.respawn.PreparedRespawnPoint
+import com.goodcontent.scoutyourspawn.respawn.RespawnSiteUnavailable
 import net.minecraft.network.FriendlyByteBuf
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerPlayer
@@ -29,12 +31,23 @@ class FinalizeSelectionPacket(
 ) {
     companion object {
         const val MAX_DIMENSION_ID_LENGTH: Int = 128
-        private const val MAX_SELECTION_ID_LENGTH: Int = 128
-        private const val MAX_PURCHASES: Int = 256
+        private const val MAX_SELECTION_ID_LENGTH: Int = EmbarkPurchaseService.MAX_SELECTION_ID_LENGTH
+        private const val MAX_PURCHASES: Int = EmbarkPurchaseService.MAX_PURCHASE_ENTRIES
 
-        private fun reject(player: ServerPlayer, message: String, reason: String) {
+        private fun reject(player: ServerPlayer, message: String, reason: String, retrySelection: Boolean = true) {
             outcome(player, "rejected", reason)
-            ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, SelectionNoticePacket(message, true))
+            ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, SelectionNoticePacket(message, retrySelection))
+        }
+
+        private fun commitSite(player: ServerPlayer, reason: String, commit: () -> PreparedRespawnPoint): PreparedRespawnPoint? = try {
+            commit()
+        } catch (_: RespawnSiteUnavailable) {
+            reject(player, "The selected spawn is no longer safe. Choose another site.", reason)
+            null
+        } catch (failure: Exception) {
+            com.mojang.logging.LogUtils.getLogger().error("Starting site commit failed for {} ({})", player.uuid, reason, failure)
+            reject(player, "Your spawn could not be saved. Contact an operator before retrying.", "site_commit_error", retrySelection = false)
+            null
         }
 
         private fun context(player: ServerPlayer) = com.goodcontent.scoutyourspawn.diagnostics.PlaytestLog.Context(
@@ -142,11 +155,9 @@ class FinalizeSelectionPacket(
                         reject(player, "Choose a solid block directly below your current position.", "reselection_invalid_site")
                         return@enqueueWork
                     }
-                    val committed = runCatching { PersonalRespawnService.completeSpawnReselection(player, approved) }
-                        .getOrElse { error ->
-                            reject(player, error.message ?: "The selected spawn is no longer safe.", "reselection_commit_rejected")
-                            return@enqueueWork
-                        }
+                    val committed = commitSite(player, "reselection_commit_rejected") {
+                        PersonalRespawnService.completeSpawnReselection(player, approved)
+                    } ?: return@enqueueWork
                     OnboardingIntegration.recordStartingSite(player, OnboardingIntegration.buildSpawnId(committed.point))
                     val released = PersonalRespawnService.releasePlayerFromSpectator(player)
                     val log = com.goodcontent.scoutyourspawn.PlaytestDiagnostics.LOG
@@ -156,6 +167,10 @@ class FinalizeSelectionPacket(
                 }
                 if (OnboardingIntegration.hasCompletedOnboarding(player)) {
                     outcome(player, "rejected", "already_completed")
+                    return@enqueueWork
+                }
+                if (!player.isSpectator || player.camera !== player) {
+                    reject(player, "Start scouting before confirming a starting selection.", "not_scouting")
                     return@enqueueWork
                 }
 
@@ -196,44 +211,25 @@ class FinalizeSelectionPacket(
                     reject(player, "Choose a valid respawn site at your current position.", "invalid_site")
                     return@enqueueWork
                 }
-                // All rejection paths above are side-effect free. Commit the site before grants.
-                val preparedPoint = runCatching { PersonalRespawnService.commitPreparedRespawnPoint(player, approvedPoint) }
-                    .getOrElse { error ->
-                        reject(player, error.message ?: "Starting site is no longer safe.", "site_commit_rejected")
-                        return@enqueueWork
-                    }
-                val resolvedPoint = preparedPoint.point
-                val spawnId = OnboardingIntegration.buildSpawnId(resolvedPoint)
-
-                when (selectionData.mode) {
-                    SelectionMode.NONE -> {
-                        if (selectionData.starterSchematicannon) KitApplicator.giveStarterSchematicannon(player)
-                        OnboardingIntegration.finalizeOnboarding(player, "spawn_only", spawnId)
-                    }
-
-                    SelectionMode.CLASS -> {
-                        val selectedKit = requireNotNull(kit)
-                        KitApplicator.apply(player, selectedKit)
-                        if (selectionData.starterSchematicannon) KitApplicator.giveStarterSchematicannon(player)
-                        OnboardingIntegration.finalizeOnboarding(player, selectedKit.id, spawnId)
-                    }
-
-                    SelectionMode.EMBARK_POINTS -> {
-                        KitApplicator.applyItems(
-                            player,
-                            purchases!!.selectedItems,
-                            EmbarkPurchaseService.SELECTION_ID
-                        )
-                        if (selectionData.starterSchematicannon) KitApplicator.giveStarterSchematicannon(player)
-                        OnboardingIntegration.finalizeOnboarding(
-                            player,
-                            EmbarkPurchaseService.SELECTION_ID,
-                            spawnId
-                        )
-                    }
-
+                val selectionId = when (selectionData.mode) {
+                    SelectionMode.NONE -> "spawn_only"
+                    SelectionMode.CLASS -> requireNotNull(kit).id
+                    SelectionMode.EMBARK_POINTS -> EmbarkPurchaseService.SELECTION_ID
                     SelectionMode.PROGRESSION -> error("Progression mode must resolve before selection finalization")
                 }
+                val replaceInventory = selectionData.mode != SelectionMode.NONE
+                val grants = try {
+                    KitApplicator.prepare(player, kit?.items ?: purchases?.selectedItems.orEmpty(),
+                        includeSchematicannon = selectionData.starterSchematicannon, replaceVanillaInventory = replaceInventory)
+                } catch (invalid: IllegalArgumentException) {
+                    reject(player, invalid.message ?: "Starting supplies are unavailable.", "invalid_grants")
+                    return@enqueueWork
+                }
+                val preparedPoint = commitSite(player, "site_commit_rejected") {
+                    PersonalRespawnService.commitPreparedRespawnPoint(player, approvedPoint)
+                } ?: return@enqueueWork
+                KitApplicator.applyPrepared(player, grants, selectionId.takeIf { replaceInventory })
+                OnboardingIntegration.finalizeOnboarding(player, selectionId, OnboardingIntegration.buildSpawnId(preparedPoint.point))
 
                 val released = PersonalRespawnService.releasePlayerFromSpectator(player)
                 val log = com.goodcontent.scoutyourspawn.PlaytestDiagnostics.LOG

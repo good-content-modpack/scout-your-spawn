@@ -1,6 +1,5 @@
 package com.goodcontent.scoutyourspawn.kit
 
-import com.mojang.brigadier.StringReader
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.TagParser
 import net.minecraft.resources.ResourceLocation
@@ -20,12 +19,12 @@ object KitItemStackFactory {
 
         val nbtStart = trimmed.indexOf('{')
         val itemIdPart = if (nbtStart >= 0) trimmed.substring(0, nbtStart) else trimmed
-        val itemId = ResourceLocation.tryParse(itemIdPart)
+        val itemId = ResourceLocation.tryParse(itemIdPart)?.takeIf { it.path.isNotEmpty() }
             ?: throw IllegalArgumentException("Invalid item id '$rawSpec'")
 
         val tag = if (nbtStart >= 0) {
             val nbtPart = trimmed.substring(nbtStart)
-            TagParser(StringReader(nbtPart)).readStruct()
+            TagParser.parseTag(nbtPart)
         } else {
             null
         }

@@ -53,6 +53,23 @@ class EmbarkPurchaseServiceTest {
         assertTrue(tooMany.message!!.contains("can only be purchased 3 time"))
     }
 
+    @Test
+    fun rejectsOversizedAndCombinedGrantsBeforeItemExpansion() {
+        val base = settings()
+        val huge = base.copy(pointQuota = Int.MAX_VALUE, items = base.items.map {
+            it.copy(cost = 1, maxPurchases = Int.MAX_VALUE, count = 16)
+        })
+        val oversized = assertFailsWith<IllegalArgumentException> {
+            EmbarkPurchaseService.validate(huge, listOf(EmbarkPurchase("logs", Int.MAX_VALUE)))
+        }
+        val combined = assertFailsWith<IllegalArgumentException> {
+            EmbarkPurchaseService.validate(huge, listOf(EmbarkPurchase("logs", 200), EmbarkPurchase("shield", 57)))
+        }
+        assertTrue(oversized.message.orEmpty().contains("total grant limit"))
+        assertTrue(combined.message.orEmpty().contains("total grant limit"))
+        assertEquals(256, EmbarkPurchaseService.validate(huge, listOf(EmbarkPurchase("logs", 256))).selectedItems.size)
+    }
+
     private fun settings(): EmbarkSettings = EmbarkSettings(
         mode = SelectionMode.EMBARK_POINTS,
         pointQuota = 6,

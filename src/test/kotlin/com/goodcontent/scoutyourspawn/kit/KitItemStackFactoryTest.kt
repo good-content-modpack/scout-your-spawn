@@ -46,6 +46,16 @@ class KitItemStackFactoryTest {
     }
 
     @Test
+    fun rejectsMissingIdAndTrailingSnbt() {
+        for (input in listOf("{Damage:0}", "minecraft:")) {
+            assertFailsWith<IllegalArgumentException> { KitItemStackFactory.parse(input) }
+        }
+        for (input in listOf("minecraft:stone{Damage:0}junk", "minecraft:stone{}{}")) {
+            assertFailsWith<com.mojang.brigadier.exceptions.CommandSyntaxException> { KitItemStackFactory.parse(input) }
+        }
+    }
+
+    @Test
     fun rejectsInvalidResource() {
         val error = assertFailsWith<IllegalArgumentException> {
             KitItemStackFactory.parse("not a resource")

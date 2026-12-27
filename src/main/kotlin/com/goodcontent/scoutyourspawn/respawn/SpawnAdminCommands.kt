@@ -135,14 +135,17 @@ open <targets> | resetrespawn <targets> | reload | help"""
         requireReady(player)
         val point = point(player)
         val level = service.resolveLevel(player.server, point.dim) ?: fail("Unknown spawn dimension.")
-        var feet = point.feet()
-        checkSite(level, feet)
-        val cache = level.getBlockState(feet).`is`(RecoveryCache.BLOCK.get())
-        if (cache) feet = feet.above()
-        if (!level.isInWorldBounds(feet.above()) || !level.isEmptyBlock(feet) || !level.isEmptyBlock(feet.above()) ||
-            (!cache && !level.getBlockState(feet.below()).`is`(RespawnMarker.BLOCK.get())))
+        val markerFeet = point.feet()
+        checkSite(level, markerFeet)
+        if (!level.getBlockState(markerFeet.below()).`is`(RespawnMarker.BLOCK.get()))
             fail("Unsafe landing; repair or reassign the spawn first.")
-        player.teleportTo(level, feet.x + 0.5, feet.y.toDouble(), feet.z + 0.5, player.yRot, player.xRot)
+        val feet = if (level.getBlockState(markerFeet).`is`(RecoveryCache.BLOCK.get())) markerFeet.above() else markerFeet
+        if (!level.isInWorldBounds(feet.above()) || !level.isEmptyBlock(feet) || !level.isEmptyBlock(feet.above()))
+            fail("Unsafe landing; repair or reassign the spawn first.")
+        val at = net.minecraft.world.phys.Vec3.atBottomCenterOf(feet)
+        player.teleportTo(level, at.x, at.y, at.z, player.yRot, player.xRot)
+        if (player.serverLevel() !== level || player.position().distanceToSqr(at) > 0.001)
+            fail("Teleport did not reach the assigned spawn.")
         return "Teleported to ${level.dimension().location()} ${feet.toShortString()}."
     }
 
