@@ -2,6 +2,7 @@ package com.goodcontent.scoutyourspawn.integration
 
 import com.goodcontent.scoutyourspawn.client.TypedDoorClientBridge
 import com.goodcontent.scoutyourspawn.network.ScoutStatusPacket
+import net.minecraft.network.Connection
 import net.minecraftforge.fml.ModList
 
 /** No optional provider types in this eagerly loaded common dispatcher. */
@@ -36,11 +37,12 @@ object DoorBridgeAvailability {
         }
     }
 
-    fun disconnectedClient() {
-        if (clientAvailable()) TypedDoorClientBridge.disconnected()
+    fun receiveClient(origin: Connection, packet: ScoutStatusPacket, requested: Boolean) {
+        if (clientAvailable()) TypedDoorClientBridge.receive(origin, packet, requested)
     }
+}
 
-    fun receiveClient(packet: ScoutStatusPacket, requested: Boolean) {
-        if (clientAvailable()) TypedDoorClientBridge.receive(packet, requested)
-    }
+internal fun doorFixtureAvailable(compatible: Boolean, required: Boolean): Boolean {
+    check(compatible || !required) { "Paired Scout GameTests require the compatible Death's Door Scout bridge" }
+    return compatible
 }

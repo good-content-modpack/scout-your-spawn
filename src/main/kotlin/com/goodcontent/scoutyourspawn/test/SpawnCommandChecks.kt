@@ -122,8 +122,7 @@ internal fun verifySpawnCommands(helper: GameTestHelper) {
             loaded.getValue(uncertain.id).unresolved() && loaded.getValue(uncertain.id).inventories.single()[0].count == 17 &&
             first.inventory.items[1].count == 3 && first.inventory.items[2].isEmpty, "Recovery ownership or save mismatch")
     } finally {
-        fixtures.forEach(data.records::remove)
-        data.touch()
+        fixtures.forEach { id -> data.records[id]?.let(data::discardRecord) }
         players.forEach { server.playerList.remove(it); it.discard() }
         channels.forEach { it.finishAndReleaseAll() }
     }

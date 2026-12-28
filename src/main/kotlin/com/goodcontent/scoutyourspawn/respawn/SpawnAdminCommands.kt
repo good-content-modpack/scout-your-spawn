@@ -39,7 +39,7 @@ open <targets> | resetrespawn <targets> | reload | help"""
             "spawn=${service.getRespawnPoint(player)?.location() ?: "unset"}, " +
                 "onboarded=${OnboardingIntegration.hasCompletedOnboarding(player)}, " +
                 "reselecting=${service.isReselectingSpawn(player)}, spectator=${player.isSpectator}, " +
-                "scoutRequested=${tag.getBoolean(RecoveryCustody.REQUESTED)}, " +
+                "scoutRequested=${tag.getString(RecoveryCustody.REQUESTED).ifEmpty { "none" }}, " +
                 "custodyFailed=${tag.getBoolean(RecoveryCustody.FAILED)}\n${listRecovery(player)}"
         })
         .then(playerCommand("getspawn") { point(it).location() })
@@ -47,8 +47,8 @@ open <targets> | resetrespawn <targets> | reload | help"""
         .then(literal("setspawn").then(argument("player", EntityArgument.player())
             .then(argument("pos", BlockPosArgument.blockPos()).executes(::setSpawn))))
         .then(playerCommand("scout") { player ->
-            requireReady(player)
-            if (service.isReselectingSpawn(player)) service.openScouting(player, arrival = false)
+            service.adminReselectionRefusal(player)?.let(::fail)
+            if (service.isReselectingSpawn(player)) SpawnSelection.resumeScouting(player, login = false)
             else if (!service.beginSpawnReselection(player)) fail("Cannot switch player to spectator; spawn unchanged.")
             "Opened spawn reselection. Inventory unchanged."
         })
@@ -111,10 +111,8 @@ open <targets> | resetrespawn <targets> | reload | help"""
         else service.commitPreparedRespawnPoint(player, site)
         OnboardingIntegration.recordStartingSite(player, OnboardingIntegration.buildSpawnId(point))
         if (scouting) {
-            service.releasePlayerFromSpectator(player)
-            ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
-                SelectionNoticePacket("An operator assigned your spawn: ${point.location()}", false, true))
-            if (player.isSpectator) fail("Spawn assigned, but game mode change was blocked. Player is still in spectator.")
+            if (!service.releaseAfterSelection(player))
+                return ctx.source.reply("Spawn assigned at ${point.location()}; retrying survival automatically.")
         }
         return ctx.source.reply("${player.scoreboardName}: assigned ${point.location()}.")
     }

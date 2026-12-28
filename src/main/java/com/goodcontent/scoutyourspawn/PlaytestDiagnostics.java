@@ -18,12 +18,7 @@ public final class PlaytestDiagnostics {
     }
     @SubscribeEvent public static void stopped(ServerStoppedEvent event) { LOG.reset("server"); }
 
-    @Mod.EventBusSubscriber(modid = "scout_your_spawn", value = net.minecraftforge.api.distmarker.Dist.CLIENT)
-    public static final class ClientLifecycle {
-        @SubscribeEvent public static void disconnect(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
-            LOG.reset("client");
-        }
-    }
+    // All selection observations are server-owned, including in an integrated server.
 
     @Mod.EventBusSubscriber(modid = "scout_your_spawn", bus = Mod.EventBusSubscriber.Bus.MOD)
     public static final class Startup {

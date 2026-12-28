@@ -2,8 +2,7 @@ package com.goodcontent.scoutyourspawn
 
 import com.goodcontent.scoutyourspawn.kit.KitApplicator
 import com.goodcontent.scoutyourspawn.integration.OnboardingIntegration
-import com.goodcontent.scoutyourspawn.integration.DoorBridgeAvailability
-import com.goodcontent.scoutyourspawn.respawn.RecoveryCustody
+import com.goodcontent.scoutyourspawn.respawn.PersonalRespawnEvents
 import com.goodcontent.scoutyourspawn.integration.OnboardingVisibilitySync
 import com.goodcontent.scoutyourspawn.embark.SelectionDataRepository
 import com.goodcontent.scoutyourspawn.network.ClassSelectorNetwork
@@ -47,21 +46,29 @@ object ServerEvents {
     @JvmStatic
     @SubscribeEvent
     fun onDatapackSync(event: OnDatapackSyncEvent) {
-        val selectionData = SelectionDataRepository.load(event.playerList.server)
+        // Joining a player is not a global config reload. Every recipient sees the
+        // same server snapshot until an explicit datapack or admin reload publishes it.
+        val selectionData = if (event.player == null) {
+            try {
+                SelectionDataRepository.load(event.playerList.server)
+            } catch (failure: Exception) {
+                com.mojang.logging.LogUtils.getLogger().warn("Selection reload rejected; keeping the previous catalog", failure)
+                SelectionDataRepository.getOrLoad()
+            }
+        } else SelectionDataRepository.getOrLoad()
         val activeInWorld = ClassSelectorScope.isActiveIn(event.playerList.server)
+        val packet = SyncClassesPacket.fromSelectionData(activeInWorld, selectionData)
 
         if (event.player != null) {
             ClassSelectorNetwork.CHANNEL.send(
-                PacketDistributor.PLAYER.with { event.player },
-                SyncClassesPacket.fromSelectionData(activeInWorld, selectionData)
+                PacketDistributor.PLAYER.with { event.player }, packet
             )
             return
         }
 
         event.playerList.players.forEach { online ->
             ClassSelectorNetwork.CHANNEL.send(
-                PacketDistributor.PLAYER.with { online },
-                SyncClassesPacket.fromSelectionData(activeInWorld, selectionData)
+                PacketDistributor.PLAYER.with { online }, packet
             )
         }
     }
@@ -78,30 +85,7 @@ object ServerEvents {
         )
         OnboardingVisibilitySync.sync(player.server)
 
-        if (!activeInWorld) {
-            return
-        }
-
-        if (!OnboardingIntegration.hasCompletedOnboarding(player)) {
-            // An unfinished first scout rejoins in spectator mode at its saved position.
-            val arriving = !player.isSpectator
-            if (PersonalRespawnService.enterSpectator(player)) {
-                PersonalRespawnService.openScouting(player, arrival = arriving)
-            }
-            return
-        }
-
-        if (RecoveryCustody.watching(player)) {
-            if (DoorBridgeAvailability.available()) return // Door's login handler resumes the episode.
-            player.persistentData.remove(RecoveryCustody.WATCH)
-        }
-        if (PersonalRespawnService.isReselectingSpawn(player)) {
-            if (PersonalRespawnService.enterSpectator(player)) {
-                PersonalRespawnService.openScouting(player, arrival = false)
-            }
-        } else {
-            PersonalRespawnService.releasePlayerFromSpectator(player)
-        }
+        if (activeInWorld) PersonalRespawnEvents.reconcile(player, login = true)
     }
 
     @JvmStatic
@@ -113,6 +97,7 @@ object ServerEvents {
         if (selected.isNotBlank()) {
             cloned.persistentData.putString(KitApplicator.SELECTED_CLASS_TAG, selected)
         }
+        PersonalRespawnService.forgetSearch(original)
         PersonalRespawnService.copyRespawnPoint(original, cloned)
         OnboardingIntegration.copyPersistentState(original, cloned)
     }
@@ -121,6 +106,8 @@ object ServerEvents {
     @SubscribeEvent
     fun onPlayerLogout(event: PlayerEvent.PlayerLoggedOutEvent) {
         val player = event.entity as? ServerPlayer ?: return
+        PersonalRespawnService.forgetSearch(player)
+        PersonalRespawnService.invalidateRespawnEffects(player)
         OnboardingVisibilitySync.sync(player.server)
     }
 }

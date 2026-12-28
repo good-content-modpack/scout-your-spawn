@@ -1,33 +1,43 @@
 package com.goodcontent.scoutyourspawn.network
 
 import com.goodcontent.scoutyourspawn.client.ClassSelectionState
+import com.goodcontent.scoutyourspawn.client.ClientOnboardingActions
 import net.minecraft.network.FriendlyByteBuf
 import net.minecraftforge.network.NetworkEvent
+import java.util.UUID
 import java.util.function.Supplier
 
-class SelectionNoticePacket(private val message: String, private val retrySelection: Boolean,
-                            private val spawnAssigned: Boolean = false) {
+class SelectionNoticePacket(private val message: String, private val status: Status = Status.NOTICE,
+                            private val session: UUID? = null) {
+    enum class Status { NOTICE, SELECTING, RELEASING, CLOSED }
+
     companion object {
         fun encode(packet: SelectionNoticePacket, buf: FriendlyByteBuf) {
             buf.writeUtf(packet.message.take(256), 256)
-            buf.writeBoolean(packet.retrySelection)
-            if (packet.spawnAssigned) buf.writeBoolean(true)
+            buf.writeEnum(packet.status)
+            buf.writeBoolean(packet.session != null)
+            packet.session?.let(buf::writeUUID)
         }
 
-        fun decode(buf: FriendlyByteBuf): SelectionNoticePacket =
-            SelectionNoticePacket(buf.readUtf(256), buf.readBoolean(), buf.isReadable && buf.readBoolean())
+        fun decode(buf: FriendlyByteBuf) = SelectionNoticePacket(buf.readUtf(256), buf.readEnum(Status::class.java),
+            if (buf.readBoolean()) buf.readUUID() else null)
 
         fun handle(packet: SelectionNoticePacket, context: Supplier<NetworkEvent.Context>) {
             val ctx = context.get()
             ctx.enqueueWork {
-                // An operator can complete reselection without a local submit action.
-                if (packet.spawnAssigned) {
-                    ClassSelectionState.selectionRequired = false
-                    ClassSelectionState.reselectingSpawn = false
-                    ClassSelectionState.promptOpen = false
-                    ClassSelectionState.clearPendingLocks()
-                } else if (packet.retrySelection) {
-                    ClassSelectionState.selectionRequired = true
+                val active = ClientOnboardingActions.session ?: ClientOnboardingActions.release
+                if (active != null && packet.session != null && packet.session != active) return@enqueueWork
+                when (packet.status) {
+                    Status.NOTICE -> Unit
+                    Status.SELECTING -> if (ClientOnboardingActions.session != null) ClassSelectionState.selectionRequired = true
+                    Status.RELEASING, Status.CLOSED -> {
+                        ClientOnboardingActions.reset()
+                        if (packet.status == Status.RELEASING) ClientOnboardingActions.release = packet.session
+                        ClassSelectionState.selectionRequired = false
+                        ClassSelectionState.reselectingSpawn = false
+                        ClassSelectionState.promptOpen = false
+                        ClassSelectionState.clearPendingLocks()
+                    }
                 }
                 ClassSelectionState.showNotice(packet.message)
             }

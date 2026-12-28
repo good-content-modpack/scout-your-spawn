@@ -3,6 +3,14 @@ package com.goodcontent.scoutyourspawn.test
 import com.goodcontent.scoutyourspawn.ClassSelectorMod
 import com.goodcontent.scoutyourspawn.integration.OnboardingIntegration
 import com.goodcontent.scoutyourspawn.integration.PlayerStartFinalizedEvent
+import com.goodcontent.scoutyourspawn.embark.SelectionMode
+import com.goodcontent.scoutyourspawn.network.ClassSelectorNetwork
+import com.goodcontent.scoutyourspawn.network.ScoutRequestPacket
+import io.netty.channel.embedded.EmbeddedChannel
+import net.minecraft.network.Connection
+import net.minecraft.network.protocol.PacketFlow
+import net.minecraft.network.protocol.game.ServerboundCustomPayloadPacket
+import net.minecraftforge.network.NetworkDirection
 import com.goodcontent.scoutyourspawn.kit.ClassKitRepository
 import com.goodcontent.scoutyourspawn.kit.KitItemStackFactory
 import com.goodcontent.scoutyourspawn.kit.KitApplicator
@@ -78,6 +86,12 @@ object BetterSpawnsGameTests {
                 "Recovery record must remain authoritative")
             helper.assertTrue(RecoveryCustody.secureForScout(player)?.record === record,
                 "Retry must not transfer the same gear a second time")
+            player.persistentData.remove(RecoveryCustody.READY)
+            player.persistentData.remove(RecoveryCustody.RECOVERY)
+            player.inventory.setItem(0, ItemStack(Items.EMERALD, 3))
+            helper.assertTrue(RecoveryCustody.secureForScout(player) == null && player.inventory.getItem(0).count == 3 &&
+                RecoveryRecordData.get(helper.level.server).records.values.single { it.owner == player.uuid } === record,
+                "An older player snapshot must not start a second debit for an existing episode")
         }
         helper.succeed()
     }
@@ -109,7 +123,7 @@ object BetterSpawnsGameTests {
 
     @JvmStatic
     @GameTest(template = "empty")
-    fun deathScoutReplacesObstructionAndSharesOneCache(helper: GameTestHelper) {
+    fun deathScoutPreservesObstructionAndSharesOneCache(helper: GameTestHelper) {
         val feet = BlockPos(3, 3, 3)
         val pos = helper.absolutePos(feet)
         val level = helper.level
@@ -123,17 +137,42 @@ object BetterSpawnsGameTests {
         helper.setBlock(feet, Blocks.STONE)
         helper.setBlock(feet.above(), Blocks.STONE)
         helper.setBlock(feet.east().below(), Blocks.STONE)
-        players.forEachIndexed { index, player ->
+        helper.setBlock(feet.east(), Blocks.AIR)
+        helper.setBlock(feet.east().above(), Blocks.AIR)
+        fun transfer(index: Int): BlockPos {
+            val player = players[index]
             player.inventory.setItem(0, ItemStack(Items.DIAMOND, index + 1))
             player.health = 0f
             RecoveryCustody.beginEpisode(player)
             player.persistentData.putLong(RecoveryCustody.FINAL_TICK, level.server.overworld().gameTime - 21)
-            val record = RecoveryCustody.secureForScout(player)?.record
-            helper.assertTrue(record?.pages == listOf(pos), "Scout must use only the saved marker position")
+            val location = checkNotNull(RecoveryCustody.secureForScout(player)?.record).pages.single()
+            helper.assertTrue(location != pos && location.closerThan(pos, 2.0),
+                "Both recoveries must use one adjacent cache, not overwrite the obstruction")
+            helper.assertBlockPresent(Blocks.STONE, feet)
+            return location
         }
+        val shared = transfer(0)
+        val cache = level.getBlockEntity(shared) as RecoveryCache.CacheEntity
+        val open = net.minecraft.world.level.block.state.properties.BlockStateProperties.OPEN
+        val viewer = testPlayer(helper)
+        viewer.setPos(shared.x + 0.5, shared.y + 0.5, shared.z + 0.5)
+        viewer.containerMenu = net.minecraft.world.inventory.ChestMenu.sixRows(1, viewer.inventory, cache)
+        level.players().add(viewer)
+        try {
+            helper.assertTrue(level.getBlockState(shared).getValue(open), "Viewer must open the cache")
+            helper.assertTrue(transfer(1) == shared, "Both recoveries must use the same adjacent cache")
+            helper.assertTrue(level.getBlockState(shared).getValue(open), "Shared deposit must preserve the open state")
+            level.setBlock(shared, level.getBlockState(shared).setValue(open, false), 2)
+            cache.recheckOpeners()
+            helper.assertTrue(level.getBlockState(shared).getValue(open), "A stable viewer must repair a stale closed state")
+        } finally {
+            cache.stopOpen(viewer)
+            viewer.containerMenu = viewer.inventoryMenu
+            level.players().remove(viewer)
+        }
+        helper.assertTrue(!level.getBlockState(shared).getValue(open), "Last viewer must close the cache")
         helper.assertBlockPresent(Blocks.STONE, feet.above())
         helper.assertBlockPresent(RespawnMarker.BLOCK.get(), feet.below())
-        val cache = level.getBlockEntity(pos) as RecoveryCache.CacheEntity
         val data = RecoveryRecordData.get(level.server)
         val first = requireNotNull(data.records[requireNotNull(cache.recoveryId)])
         first.beginAudit(listOf(RecoveryRecordData.AuditSlot("fixture:0", ItemStack(Items.DIAMOND, 1))), level.gameTime)
@@ -148,8 +187,112 @@ object BetterSpawnsGameTests {
             "Advancing the shell must not erase an unresolved debit audit or issue a receipt")
         val second = requireNotNull(cache.recoveryId)
         cache.identify(second, 99)
+        level.setBlock(shared, level.getBlockState(shared).setValue(open, true), 2)
         cache.onLoad()
+        helper.assertTrue(!level.getBlockState(shared).getValue(open), "Load with no viewers must close a saved open cache")
         helper.assertTrue(cache.removeItem(0, 64).count == 2, "A stale page must rebind the second inventory at the same marker")
+        helper.succeed()
+    }
+
+    @JvmStatic
+    @GameTest(template = "tall")
+    fun landingBudgetContinuesFromAcceptedColumn(helper: GameTestHelper) {
+        val feet = BlockPos(4, 32, 4)
+        for (block in BlockPos.betweenClosed(feet.offset(-4, 0, -4), feet.offset(4, 0, 4))) {
+            helper.setBlock(block.below(), Blocks.STONE)
+            helper.setBlock(block, Blocks.AIR)
+            helper.setBlock(block.above(), Blocks.AIR)
+        }
+        val pos = helper.absolutePos(feet)
+        val player = testPlayer(helper)
+        player.setPos(pos.x + .5, pos.y.toDouble(), pos.z + .5)
+        val hint = PersonalRespawnPoint(helper.level.dimension().location().toString(), pos.x, pos.y, pos.z)
+        try {
+            val search = PersonalRespawnService.startSearch(player, hint)
+            val first = search.nextSites().map { it.point }.toSet()
+            helper.assertTrue(first.size == 32 && hint in first, "Expected first batch of distinct sites")
+            player.setPos(pos.x + 100.5, pos.y.toDouble(), pos.z + .5)
+            val next = search.nextSites().first().point
+            helper.assertTrue(next !in first && kotlin.math.abs(next.x - pos.x) <= 8,
+                "Search must advance, not restart or follow the moving camera")
+        } finally { PersonalRespawnService.forgetSearch(player) }
+        helper.succeed()
+    }
+
+    @JvmStatic
+    @GameTest(template = "empty", batch = "scout-site-lock")
+    fun serverLockSurvivesMovementButNotANewSession(helper: GameTestHelper) {
+        val level = helper.level
+        val players = level.server.playerList
+        val wire = Connection(PacketFlow.SERVERBOUND)
+        val channel = EmbeddedChannel(wire)
+        val player = ServerPlayer(level.server, level, GameProfile(UUID.randomUUID(), "SiteLock"))
+        val service = PersonalRespawnService
+        try {
+            players.placeNewPlayer(wire, player)
+            val pos = helper.absolutePos(BlockPos(2, 2, 2))
+            val point = PersonalRespawnPoint(level.dimension().location().toString(), pos.x, pos.y, pos.z)
+            player.setPos(pos.x + .5, pos.y.toDouble(), pos.z + .5)
+            val session = checkNotNull(service.scoutSession(player))
+            fun lock() = player.connection.handleCustomPayload(ClassSelectorNetwork.CHANNEL.toVanillaPacket(
+                ScoutRequestPacket(session, ScoutRequestPacket.Action.LOCK), NetworkDirection.PLAY_TO_SERVER) as ServerboundCustomPayloadPacket)
+            lock()
+            player.setPos(pos.x + 80.5, pos.y.toDouble(), pos.z + .5)
+            fun anchor(mode: SelectionMode): PersonalRespawnPoint? {
+                service.cancelSearch(player)
+                service.startSearch(player, point, net.minecraft.nbt.CompoundTag().apply { putString("mode", mode.wireName) })
+                return service.acceptedSite(player)
+            }
+            for (mode in listOf(SelectionMode.CLASS, SelectionMode.EMBARK_POINTS))
+                helper.assertTrue(anchor(mode) == point, "$mode must use the server lock, not the later camera")
+            service.openScouting(player, false)
+            lock()
+            player.setPos(pos.x + 90.5, pos.y.toDouble(), pos.z + .5)
+            helper.assertTrue(anchor(SelectionMode.CLASS) == point.copy(x = pos.x + 90),
+                "A stale lock must not authorize remote coordinates in a new session")
+        } finally {
+            service.cancelSearch(player)
+            players.getPlayer(player.uuid)?.let { players.remove(it); it.discard() }
+            channel.finishAndReleaseAll()
+        }
+        helper.succeed()
+    }
+
+    @JvmStatic
+    @GameTest(template = "empty", batch = "scout-interrupted-search")
+    fun interruptedSelectionPreservesAnchorAndValuableFloor(helper: GameTestHelper) {
+        val level = helper.level
+        val pos = helper.absolutePos(BlockPos.ZERO).atY(level.maxBuildHeight - 12)
+        val hint = PersonalRespawnPoint(level.dimension().location().toString(), pos.x, pos.y, pos.z)
+        level.setBlockAndUpdate(pos.below(), Blocks.DIAMOND_BLOCK.defaultBlockState())
+        val original = testPlayer(helper)
+        val replacement = testPlayer(helper)
+        original.setPos(pos.x + .5, pos.y.toDouble(), pos.z + .5)
+        val service = PersonalRespawnService
+        try {
+            helper.assertTrue(service.validateOnboardingRespawnPoint(original, hint) == null,
+                "A valuable preferred floor must not be replaced")
+            val search = service.startSearch(original, hint)
+            helper.assertTrue(search.nextSites().none() && search.pending,
+                "Rejected positions must count toward the per-tick budget")
+            service.forgetSearch(original)
+            service.copyRespawnState(original.persistentData.copy(), replacement.persistentData)
+            replacement.setPos(pos.x + 100.5, pos.y.toDouble(), pos.z + .5)
+            val resumed = service.startSearch(replacement, hint)
+            helper.assertTrue(!search.current && resumed.current, "Replacement must own the only live search")
+            val site = (1..40).firstNotNullOfOrNull { resumed.nextSites().firstOrNull() }
+                ?: throw GameTestAssertException("Expected a local air-supported fallback")
+            val feet = BlockPos(site.point.x, site.point.y, site.point.z)
+            helper.assertTrue(site.emptyFloor && feet.closerThan(pos, 3.0) && level.isEmptyBlock(feet.below()),
+                "The resumed search must stay at the original site and only build in air")
+            service.commitPreparedRespawnPoint(replacement, site)
+            helper.assertTrue(level.getBlockState(pos.below()).`is`(Blocks.DIAMOND_BLOCK) &&
+                level.getBlockState(feet.below()).`is`(RespawnMarker.BLOCK.get()) && service.acceptedSite(replacement) == null,
+                "Committing an alternate marker must preserve the original floor and close the search")
+        } finally {
+            service.cancelSearch(original)
+            service.cancelSearch(replacement)
+        }
         helper.succeed()
     }
 

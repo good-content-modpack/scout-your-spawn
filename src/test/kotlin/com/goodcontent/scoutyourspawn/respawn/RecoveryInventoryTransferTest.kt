@@ -23,6 +23,37 @@ class RecoveryInventoryTransferTest {
         }
     }
 
+    @Test fun `unstable provider before debit leaves even the first slot untouched`() {
+        val owner = Any()
+        val stack = ItemStack(Items.DIAMOND, 4)
+        var clears = 0
+        val slot = RecoverySource("fixture:0", owner, stack.copy(), { stack }) { clears++ }
+        val outcome = reconcileRecoveryTransfer(listOf(slot), { listOf(slot.copy(owner = Any())) })
+        assertFalse(outcome.complete)
+        assertTrue(outcome.stacks.isEmpty())
+        assertEquals(0, clears)
+        assertEquals(TransferOutcome.UNCHANGED, outcome.outcome)
+    }
+
+    @Test fun `a transient provider outage after debit retries only the read`() {
+        val owner = Any()
+        var stack = ItemStack(Items.DIAMOND, 4)
+        var clears = 0
+        var reads = 0
+        fun enumerate() = listOf(RecoverySource("fixture:0", owner, stack.copy(), { stack }) {
+            clears++
+            stack = ItemStack.EMPTY
+        })
+        val outcome = reconcileRecoveryTransfer(enumerate(), {
+            if (++reads == 2) error("temporary provider outage")
+            enumerate()
+        })
+        assertTrue(outcome.complete)
+        assertEquals(1, clears)
+        assertEquals(3, reads)
+        assertEquals(4, outcome.stacks.single().count)
+    }
+
     @Test fun `relocation followed by throwing comparison exposes no staged credits`() {
         val slots = mutableListOf(ItemStack(Items.DIAMOND, 2), ItemStack(Items.EMERALD, 3), ItemStack.EMPTY)
         fun enumerate() = slots.indices.map { i ->
@@ -59,6 +90,7 @@ class RecoveryInventoryTransferTest {
             assertFalse(outcome.complete)
             assertTrue(outcome.stacks.isEmpty())
             assertEquals(2, current.sumOf { it.count })
+            assertEquals(TransferOutcome.UNRESOLVED, outcome.outcome)
         }
     }
 
@@ -71,6 +103,7 @@ class RecoveryInventoryTransferTest {
         val outcome = reconcileRecoveryTransfer(enumerate(), ::enumerate)
         assertFalse(outcome.complete)
         assertNotNull(outcome.failure)
+        assertEquals(TransferOutcome.PARTIAL, outcome.outcome)
         assertEquals(2, outcome.stacks.single().count)
         assertTrue(installed.single().isEmpty)
     }

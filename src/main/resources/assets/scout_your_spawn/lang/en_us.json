@@ -18,6 +18,8 @@
   "hud.scout_your_spawn.supplies_site": "Choose supplies & site",
   "hud.scout_your_spawn.begin": "Begin",
   "hud.scout_your_spawn.shift": "Shift+%s",
+  "hud.scout_your_spawn.rebind": "Bind Open Scout Your Spawn in Options → Controls → Key Binds to continue.",
+  "hud.scout_your_spawn.controls": "Controls",
   "message.scout_your_spawn.guidance_spawn_title": "Choose your starting spot",
   "message.scout_your_spawn.guidance_spawn_hint": "Scout as a spectator; press Shift+%s to begin here.",
   "message.scout_your_spawn.guidance_class_title": "Choose your class and starting site",

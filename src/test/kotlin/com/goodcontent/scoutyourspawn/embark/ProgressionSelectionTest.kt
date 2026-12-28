@@ -9,6 +9,17 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class ProgressionSelectionTest {
+    @Test fun configuredNonClassModesNeverLoadPreviousKits() {
+        var loads = 0
+        val configured = EmbarkSettings(mode = SelectionMode.CLASS, pointQuota = 10, items = emptyList())
+        val loader = { loads++; kits }
+        assertEquals(kits, SelectionDataRepository.configuredSelection(configured, loader).kits)
+        for (mode in listOf(SelectionMode.NONE, SelectionMode.EMBARK_POINTS)) {
+            assertTrue(SelectionDataRepository.configuredSelection(configured.copy(mode = mode), loader).kits.isEmpty())
+        }
+        assertEquals(1, loads)
+    }
+
     private val classIds = listOf(
         "wayfinder", "field_cook", "rail_scout", "flood_runner", "market_runner", "trail_wrangler"
     )

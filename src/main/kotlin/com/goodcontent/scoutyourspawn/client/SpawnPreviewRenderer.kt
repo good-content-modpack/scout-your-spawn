@@ -1,7 +1,11 @@
 package com.goodcontent.scoutyourspawn.client
 
 import com.goodcontent.scoutyourspawn.ClassSelectorMod
+import com.goodcontent.scoutyourspawn.embark.SelectionMode
+import com.goodcontent.scoutyourspawn.respawn.LandingSafety
 import net.minecraft.client.Minecraft
+import net.minecraft.client.multiplayer.ClientLevel
+import net.minecraft.client.player.LocalPlayer
 import net.minecraft.client.renderer.LevelRenderer
 import net.minecraft.client.renderer.RenderType
 import net.minecraft.core.BlockPos
@@ -16,6 +20,11 @@ import net.minecraftforge.fml.common.Mod
 object SpawnPreviewRenderer {
     private var releasedTicks = 0
     private var releaseArmed = false
+    private var scoutingPlayer: LocalPlayer? = null
+    private var scoutingLevel: ClientLevel? = null
+    private var preview: Preview? = null
+
+    private data class Preview(val origin: BlockPos, val mode: SelectionMode, val reselecting: Boolean, val floor: BlockPos?)
 
     @JvmStatic
     @SubscribeEvent
@@ -23,11 +32,17 @@ object SpawnPreviewRenderer {
         if (event.phase != TickEvent.Phase.END) return
         val minecraft = Minecraft.getInstance()
         val player = minecraft.player
-        if (player == null || !player.isSpectator || !ClassSelectionState.selectionRequired || !ClassSelectionState.activeInCurrentWorld) {
+        val level = minecraft.level
+        val state = ClassSelectionState
+        preview = null
+        if (player !== scoutingPlayer || level !== scoutingLevel || player == null || level == null ||
+            !player.isSpectator || !state.selectionRequired || !state.activeInCurrentWorld) {
             releasedTicks = 0
             releaseArmed = false
-            return
+            scoutingPlayer = player?.takeIf { it.isSpectator && state.selectionRequired && state.activeInCurrentWorld }
+            scoutingLevel = level?.takeIf { scoutingPlayer != null }
         }
+        if (player == null || level == null || scoutingPlayer !== player || scoutingLevel !== level || minecraft.cameraEntity !== player) return
         val options = minecraft.options
         val movementHeld = options.keyUp.isDown || options.keyDown.isDown
                 || options.keyLeft.isDown || options.keyRight.isDown
@@ -38,6 +53,20 @@ object SpawnPreviewRenderer {
         } else if (releaseArmed) {
             releasedTicks = (releasedTicks + 1).coerceAtMost(40)
         }
+        if (releasedTicks < 40 || minecraft.screen != null) return
+        val origin = player.blockPosition().immutable()
+        val first = if (level.hasChunkAt(origin)) {
+            LandingSafety.firstSturdyBase(origin, level.minBuildHeight, level.maxBuildHeight) { base ->
+                level.isInWorldBounds(base) && level.getBlockState(base).isFaceSturdy(level, base, Direction.UP)
+            }
+        } else null
+        val safe = first?.takeIf { base ->
+            val feet = base.above()
+            LandingSafety.canPrepareMarker(level, feet) && LandingSafety.markerFloor(level, base) &&
+                LandingSafety.clear(level, feet, player)
+        }
+        // Cache both hits and misses. Terrain is sampled again next tick, not every rendered frame.
+        preview = Preview(origin, state.selectionMode, state.reselectingSpawn, safe)
     }
 
     @JvmStatic
@@ -47,19 +76,12 @@ object SpawnPreviewRenderer {
         val mc = Minecraft.getInstance()
         val player = mc.player ?: return
         val level = mc.level ?: return
-        if (mc.screen != null || !player.isSpectator) return
-
-        val x = player.blockX
-        val z = player.blockZ
-        var base: BlockPos? = null
-        for (y in player.blockY.coerceAtMost(level.maxBuildHeight - 3) downTo level.minBuildHeight) {
-            val candidate = BlockPos(x, y, z)
-            if (level.getBlockState(candidate).isFaceSturdy(level, candidate, Direction.UP)) {
-                base = candidate
-                break
-            }
-        }
-        val target = base ?: return
+        val sample = preview ?: return
+        val state = ClassSelectionState
+        if (mc.screen != null || player !== scoutingPlayer || level !== scoutingLevel || !player.isSpectator ||
+            mc.cameraEntity !== player || !state.selectionRequired || !state.activeInCurrentWorld ||
+            sample.origin != player.blockPosition() || sample.mode != state.selectionMode || sample.reselecting != state.reselectingSpawn) return
+        val target = sample.floor ?: return
         val camera = event.camera.position
         val pose = event.poseStack
         pose.pushPose()

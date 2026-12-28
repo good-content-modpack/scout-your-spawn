@@ -1,6 +1,7 @@
 package com.goodcontent.scoutyourspawn.client
 
 import com.goodcontent.scoutyourspawn.embark.EmbarkPoolItem
+import com.goodcontent.scoutyourspawn.embark.SelectionMode
 import com.goodcontent.scoutyourspawn.kit.KitItemStackFactory
 import com.goodcontent.scoutyourspawn.kit.KitSlot
 import net.minecraft.client.gui.GuiGraphics
@@ -10,14 +11,10 @@ import net.minecraft.network.chat.Component
 import net.minecraft.world.item.ItemStack
 
 class EmbarkSelectionScreen(
-    private val poolItems: List<EmbarkPoolItem>,
-    private val pointQuota: Int
+    poolItems: List<EmbarkPoolItem>,
+    pointQuota: Int
 ) : Screen(Component.literal("Embark Supplies")) {
     private companion object {
-        private const val OUTER_PADDING = 14
-        private const val TOP_MARGIN = 28
-        private const val BOTTOM_MARGIN = 16
-        private const val PANEL_GAP = 10
         private const val PANEL_BACKGROUND = 0xC8141820.toInt()
         private const val PANEL_BORDER = 0xFF33404D.toInt()
         private const val PANEL_ACCENT = 0xFF6E8CA6.toInt()
@@ -27,11 +24,7 @@ class EmbarkSelectionScreen(
         private const val TEXT_GOOD = 0xA7E0A4
         private const val TEXT_BAD = 0xD58A8A
         private const val BUTTON_HEIGHT = 20
-        private const val ROW_HEIGHT = 32
-        private const val ITEM_COLUMNS = 2
-        private const val ACTION_BUTTON_COUNT = 5
-        private const val RECOMMENDED_FILTER_ID = "recommended"
-        private const val ALL_FILTER_ID = "all"
+        private const val ROW_HEIGHT = EmbarkGeometry.ROW_HEIGHT
         private const val RECOMMENDED_ITEM_COUNT = 12
         private val RECOMMENDED_ITEM_IDS = listOf(
             "filled_waterskin",
@@ -49,19 +42,14 @@ class EmbarkSelectionScreen(
         )
     }
 
-    private data class ItemFilter(val id: String, val label: String)
-
-    private data class Layout(
-        val leftX: Int,
-        val rightX: Int,
-        val top: Int,
-        val bottom: Int,
-        val leftWidth: Int,
-        val rightWidth: Int,
-        val height: Int
-    )
-
-    private var page: Int = 0
+    private var poolItems = poolItems
+    private fun view(items: List<EmbarkPoolItem>) = EmbarkCatalogView(items, RECOMMENDED_ITEM_IDS, RECOMMENDED_ITEM_COUNT) {
+        KitItemStackFactory.create(it.item, it.count) ?: ItemStack.EMPTY
+    }
+    private var catalog = view(poolItems)
+    private var pointQuota = pointQuota
+    private var layout = EmbarkGeometry.at(0, 0)
+    private var page = 0
     private val minusButtons: MutableList<Button> = mutableListOf()
     private val plusButtons: MutableList<Button> = mutableListOf()
     private var previousPageButton: Button? = null
@@ -71,17 +59,17 @@ class EmbarkSelectionScreen(
     private var clearSuppliesButton: Button? = null
     private var randomizeSuppliesButton: Button? = null
     private var beginButton: Button? = null
-    private val filterButtons: MutableList<Button> = mutableListOf()
-    private var selectedFilterId: String = RECOMMENDED_FILTER_ID
-    private var filterAreaBottom: Int = 0
+    private val filterChoices get() = catalog.filters
+    private var selectedFilterId = RECOMMENDED_FILTER_ID
     private var hoveredItem: ItemStack = ItemStack.EMPTY
 
     override fun init() {
         minusButtons.clear()
         plusButtons.clear()
-        filterButtons.clear()
+        layout = EmbarkGeometry.at(width, height)
+        if (filterChoices.none { it.id == selectedFilterId }) selectedFilterId = RECOMMENDED_FILTER_ID
 
-        if (poolItems.isEmpty()) {
+        if (poolItems.isEmpty() || !layout.usable) {
             previousPageButton = null
             nextPageButton = null
             lockRespawnButton = null
@@ -92,37 +80,39 @@ class EmbarkSelectionScreen(
             return
         }
 
-        val layout = computeLayout()
         buildFilterButtons(layout)
-        val capacity = pageCapacity(layout)
-        page = page.coerceIn(0, maxPage(capacity))
+        page = page.coerceIn(0, maxPage())
 
-        repeat(capacity) { index ->
-            val cell = itemCell(layout, index)
+        repeat(layout.capacity) { index ->
+            val cell = layout.cell(index)
             minusButtons += addRenderableWidget(
                 Button.builder(Component.literal("-")) {
+                    if (!useCurrentCatalog()) return@builder
                     visibleItems().getOrNull(index)?.let(ClassSelectionState::removeEmbarkPurchase)
                     refreshButtonState()
                 }.pos(cell.controlX, cell.y).size(18, BUTTON_HEIGHT).build()
             )
             plusButtons += addRenderableWidget(
                 Button.builder(Component.literal("+")) {
+                    if (!useCurrentCatalog()) return@builder
                     visibleItems().getOrNull(index)?.let(ClassSelectionState::addEmbarkPurchase)
                     refreshButtonState()
                 }.pos(cell.controlX + 20, cell.y).size(18, BUTTON_HEIGHT).build()
             )
         }
 
-        val pageY = layout.bottom - BUTTON_HEIGHT - 8
+        val pageY = layout.pageY
         previousPageButton = addRenderableWidget(
             Button.builder(Component.literal("<")) {
+                if (!useCurrentCatalog()) return@builder
                 page = (page - 1).coerceAtLeast(0)
                 refreshButtonState()
             }.pos(layout.leftX + 8, pageY).size(36, BUTTON_HEIGHT).build()
         )
         nextPageButton = addRenderableWidget(
             Button.builder(Component.literal(">")) {
-                page = (page + 1).coerceAtMost(maxPage(capacity))
+                if (!useCurrentCatalog()) return@builder
+                page = (page + 1).coerceAtMost(maxPage())
                 refreshButtonState()
             }.pos(layout.leftX + layout.leftWidth - 44, pageY).size(36, BUTTON_HEIGHT).build()
         )
@@ -133,6 +123,7 @@ class EmbarkSelectionScreen(
 
         beginButton = addRenderableWidget(
             Button.builder(Component.literal("Begin")) {
+                if (!useCurrentCatalog()) return@builder
                 val purchases = ClassSelectionState.selectedEmbarkPurchases()
                 if (!ClientOnboardingActions.submitEmbarkSelection(purchases)) return@builder
                 onClose()
@@ -140,28 +131,32 @@ class EmbarkSelectionScreen(
         )
 
         clearRespawnButton = addRenderableWidget(
-            Button.builder(Component.literal("Unlock Respawn")) {
+            Button.builder(Component.literal("Unlock Spawn")) {
+                if (!useCurrentCatalog()) return@builder
                 ClientOnboardingActions.clearLockedRespawn()
                 refreshButtonState()
             }.pos(actionX, actionBottom - (BUTTON_HEIGHT + 4) * 2).size(actionWidth, BUTTON_HEIGHT).build()
         )
 
         lockRespawnButton = addRenderableWidget(
-            Button.builder(Component.literal("Lock Current Respawn")) {
+            Button.builder(Component.literal("Lock Spawn")) {
+                if (!useCurrentCatalog()) return@builder
                 if (!ClientOnboardingActions.lockCurrentRespawn(minecraft ?: return@builder)) return@builder
                 refreshButtonState()
             }.pos(actionX, actionBottom - (BUTTON_HEIGHT + 4) * 3).size(actionWidth, BUTTON_HEIGHT).build()
         )
 
         clearSuppliesButton = addRenderableWidget(
-            Button.builder(Component.literal("Clear Supplies")) {
+            Button.builder(Component.literal("Clear Items")) {
+                if (!useCurrentCatalog()) return@builder
                 ClassSelectionState.embarkPurchases.clear()
                 refreshButtonState()
             }.pos(actionX, actionBottom - (BUTTON_HEIGHT + 4) * 4).size(actionWidth, BUTTON_HEIGHT).build()
         )
 
         randomizeSuppliesButton = addRenderableWidget(
-            Button.builder(Component.literal("Randomize Supplies")) {
+            Button.builder(Component.literal("Randomize")) {
+                if (!useCurrentCatalog()) return@builder
                 ClassSelectionState.randomizeEmbarkPurchases()
                 refreshButtonState()
             }.pos(actionX, actionBottom - (BUTTON_HEIGHT + 4) * 5).size(actionWidth, BUTTON_HEIGHT).build()
@@ -170,9 +165,33 @@ class EmbarkSelectionScreen(
         refreshButtonState()
     }
 
+    override fun tick() {
+        super.tick()
+        if (useCurrentCatalog()) refreshButtonState()
+    }
+
+    private fun applicable(): Boolean = ClassSelectionState.run {
+        activeInCurrentWorld && selectionRequired && !reselectingSpawn && selectionMode == SelectionMode.EMBARK_POINTS && hasSelectionOptions()
+    }
+
+    private fun catalogMatches(): Boolean = poolItems === ClassSelectionState.embarkItems && pointQuota == ClassSelectionState.pointQuota
+
+    private fun useCurrentCatalog(): Boolean {
+        if (!applicable()) {
+            onClose()
+            return false
+        }
+        if (catalogMatches()) return true
+        poolItems = ClassSelectionState.embarkItems
+        pointQuota = ClassSelectionState.pointQuota
+        catalog = view(poolItems)
+        hoveredItem = ItemStack.EMPTY
+        rebuildWidgets()
+        return false // the next click must be against the newly displayed offer
+    }
+
     private fun refreshButtonState() {
-        val capacity = minusButtons.size.coerceAtLeast(1)
-        page = page.coerceIn(0, maxPage(capacity))
+        page = page.coerceIn(0, maxPage())
         val visible = visibleItems()
 
         minusButtons.forEachIndexed { index, button ->
@@ -189,12 +208,7 @@ class EmbarkSelectionScreen(
         }
 
         previousPageButton?.active = page > 0
-        nextPageButton?.active = page < maxPage(capacity)
-        filterButtons.forEachIndexed { index, button ->
-            val filter = filters().getOrNull(index)
-            button.visible = filter != null
-            button.active = filter != null && filter.id != selectedFilterId
-        }
+        nextPageButton?.active = page < maxPage()
         lockRespawnButton?.active = ClassSelectionState.activeInCurrentWorld
         clearRespawnButton?.active = ClassSelectionState.activeInCurrentWorld && ClassSelectionState.lockedRespawn != null
         clearSuppliesButton?.active = ClassSelectionState.activeInCurrentWorld && ClassSelectionState.embarkPurchases.isNotEmpty()
@@ -212,19 +226,22 @@ class EmbarkSelectionScreen(
         gui.fill(0, 0, width, height, 0xE10A0D12.toInt())
         gui.drawCenteredString(font, title, width / 2, 10, TEXT_PRIMARY)
 
-        if (poolItems.isEmpty()) {
-            gui.drawCenteredString(font, Component.literal("No embark items available."), width / 2, height / 2 - 10, TEXT_BAD)
-            gui.drawCenteredString(font, Component.literal("Ask an admin to configure embark.json."), width / 2, height / 2 + 4, TEXT_MUTED)
-            super.render(gui, mouseX, mouseY, partialTick)
+        if (!applicable() || !catalogMatches()) return // never display stale prices between packet and tick
+        if (!layout.usable) {
+            gui.drawCenteredString(font, Component.literal("Make the window larger to select supplies."), width / 2, height / 2, TEXT_MUTED)
             return
         }
 
-        val layout = computeLayout()
         drawPanel(gui, layout.leftX, layout.top, layout.leftWidth, layout.height, "Supply Pool")
         drawPanel(gui, layout.rightX, layout.top, layout.rightWidth, layout.height, "Embark Checklist")
 
         renderPoolPanel(gui, layout, mouseX, mouseY)
-        renderSummaryPanel(gui, layout)
+        gui.enableScissor(layout.rightX + 1, layout.top + 19, layout.rightX + layout.rightWidth - 1, layout.actionTop)
+        try {
+            renderSummaryPanel(gui, layout)
+        } finally {
+            gui.disableScissor()
+        }
 
         hoveredItem.takeIf { !it.isEmpty }?.let {
             gui.renderTooltip(font, it, mouseX, mouseY)
@@ -235,23 +252,26 @@ class EmbarkSelectionScreen(
 
     override fun isPauseScreen(): Boolean = false
 
-    private fun renderPoolPanel(gui: GuiGraphics, layout: Layout, mouseX: Int, mouseY: Int) {
+    private fun renderPoolPanel(gui: GuiGraphics, layout: EmbarkGeometry, mouseX: Int, mouseY: Int) {
         val innerX = layout.leftX + 8
         val innerWidth = layout.leftWidth - 16
         var y = layout.top + 24
         val spent = ClassSelectionState.spentEmbarkPoints()
         val remaining = ClassSelectionState.remainingEmbarkPoints()
 
-        gui.drawString(font, Component.literal("Points: $remaining available / $pointQuota"), innerX, y, if (remaining >= 0) TEXT_GOOD else TEXT_BAD)
         val spentLabel = "Spent: $spent"
-        gui.drawString(font, Component.literal(spentLabel), innerX + innerWidth - font.width(spentLabel), y, TEXT_MUTED)
+        val remainingLabel = fitText("Points: $remaining / $pointQuota", innerWidth - font.width(spentLabel) - 4)
+        gui.drawString(font, remainingLabel, innerX, y, if (remaining >= 0) TEXT_GOOD else TEXT_BAD)
+        gui.drawString(font, spentLabel, innerX + innerWidth - font.width(spentLabel), y, TEXT_MUTED)
         y += 14
-        gui.drawString(font, Component.literal(currentFilterCaption()), innerX, y, TEXT_WARM)
+        gui.drawString(font, "Filter", innerX, y, TEXT_WARM)
+        val selected = filterChoices.firstOrNull { it.id == selectedFilterId }?.label ?: "Recommended"
+        gui.drawCenteredString(font, fitText(selected, innerWidth - 50), innerX + innerWidth / 2, layout.filterTop + 6, TEXT_PRIMARY)
 
         visibleItems().forEachIndexed { index, item ->
-            val cell = itemCell(layout, index)
+            val cell = layout.cell(index)
             val rowTop = cell.y
-            val stack = KitItemStackFactory.create(item.item, item.count) ?: ItemStack.EMPTY
+            val stack = catalog.preview(item)
             val quantity = ClassSelectionState.embarkPurchases[item.id] ?: 0
             val rowBottom = rowTop + ROW_HEIGHT - 1
             val rowColor = if (quantity > 0) 0x55304024 else 0x4411141A
@@ -266,31 +286,45 @@ class EmbarkSelectionScreen(
             }
 
             val textX = cell.x + 22
-            val controlsX = cell.controlX - 3
-            val textWidth = (controlsX - textX - 4).coerceAtLeast(60)
+            val textWidth = cell.textWidth
+            val meta = "${item.cost} pt | $quantity/${item.maxPurchases}"
             val metaColor = rowMetaColor(item, quantity)
 
-            gui.drawString(font, Component.literal(fitText(item.title, textWidth)), textX, rowTop + 1, TEXT_PRIMARY)
-            gui.drawString(font, Component.literal(fitText(item.blurb, textWidth)), textX, rowTop + 11, TEXT_MUTED)
-            gui.drawString(font, Component.literal(fitText(rowMetaLabel(item, quantity), textWidth)), textX, rowTop + 21, metaColor)
+            gui.drawString(font, fitText(item.title, textWidth), textX, rowTop + 1, TEXT_PRIMARY)
+            if (font.width(meta) > textWidth) {
+                gui.drawString(font, fitText("${item.cost} pt", textWidth), textX, rowTop + 11, metaColor)
+                gui.drawString(font, fitText("$quantity/${item.maxPurchases}", textWidth), textX, rowTop + 21, metaColor)
+            } else {
+                gui.drawString(font, fitText(item.blurb, textWidth), textX, rowTop + 11, TEXT_MUTED)
+                gui.drawString(font, fitText("$meta | ${rowMetaLabel(item, quantity)}", textWidth), textX, rowTop + 21, metaColor)
+            }
         }
 
-        val capacity = pageCapacity(layout)
-        val pageLabel = "Page ${page + 1} / ${maxPage(capacity) + 1}"
+        val pageLabel = "${page + 1} / ${maxPage() + 1}"
         gui.drawCenteredString(font, Component.literal(pageLabel), layout.leftX + layout.leftWidth / 2, layout.bottom - 22, TEXT_MUTED)
     }
 
-    private fun renderSummaryPanel(gui: GuiGraphics, layout: Layout) {
+    private fun renderSummaryPanel(gui: GuiGraphics, layout: EmbarkGeometry) {
         val innerX = layout.rightX + 10
         val innerWidth = layout.rightWidth - 20
-        val contentBottom = actionAreaTop(layout) - 8
-        gui.fill(innerX - 2, actionAreaTop(layout) - 6, innerX + innerWidth + 2, actionAreaTop(layout) - 5, PANEL_BORDER)
-        var y = layout.top + 10
+        val contentBottom = layout.summaryBottom
+        gui.fill(innerX - 2, layout.actionTop - 6, innerX + innerWidth + 2, layout.actionTop - 5, PANEL_BORDER)
+        var y = layout.summaryTop
         val lockedRespawn = ClassSelectionState.lockedRespawn
         val currentPlayer = minecraft?.player
         val currentDim = currentPlayer?.level()?.dimension()?.location()?.toString() ?: "unknown"
         val currentCoords = currentPlayer?.let { "${it.blockX} ${it.blockY} ${it.blockZ}" } ?: "unknown"
         val purchases = ClassSelectionState.selectedEmbarkPurchases()
+        if (layout.compactSummary) {
+            fun line(text: String, color: Int) {
+                if (layout.summaryFits(y, font.lineHeight)) gui.drawString(font, fitText(text, innerWidth), innerX, y, color)
+                y += 12
+            }
+            if (lockedRespawn == null) line("Spawn not locked", TEXT_BAD) else line("Locked spawn", TEXT_GOOD)
+            lockedRespawn?.let { line("${it.x} ${it.y} ${it.z}", TEXT_GOOD) }
+            line("Picked: ${purchases.sumOf { it.quantity }}", TEXT_PRIMARY)
+            return
+        }
 
         gui.drawString(font, Component.literal("How to begin"), innerX, y, TEXT_PRIMARY)
         y += 12
@@ -319,12 +353,11 @@ class EmbarkSelectionScreen(
             gui.drawString(font, Component.literal("None selected."), innerX, y, TEXT_BAD)
             y += 12
         } else {
-            val itemsById = poolItems.associateBy { it.id }
             val lineCapacity = ((contentBottom - y - 2) / 10).coerceAtLeast(0)
             val visibleCount = if (purchases.size > lineCapacity && lineCapacity > 1) lineCapacity - 1 else lineCapacity
 
             purchases.take(visibleCount).forEach { purchase ->
-                val item = itemsById[purchase.itemId]
+                val item = catalog.byId[purchase.itemId]
                 val title = item?.title ?: purchase.itemId
                 val totalCost = item?.let { it.cost * purchase.quantity }
                 val costLabel = totalCost?.let { " ($it pts)" }.orEmpty()
@@ -397,64 +430,13 @@ class EmbarkSelectionScreen(
         gui.drawString(font, Component.literal(label), x + 8, y + 5, TEXT_PRIMARY)
     }
 
-    private fun computeLayout(): Layout {
-        val fullWidth = width - OUTER_PADDING * 2
-        val rightWidth = (fullWidth / 3).coerceIn(190, 230)
-        val leftWidth = fullWidth - rightWidth - PANEL_GAP
-        val top = TOP_MARGIN
-        val height = height - TOP_MARGIN - BOTTOM_MARGIN
-        val leftX = OUTER_PADDING
-        val rightX = leftX + leftWidth + PANEL_GAP
-
-        return Layout(
-            leftX = leftX,
-            rightX = rightX,
-            top = top,
-            bottom = top + height,
-            leftWidth = leftWidth,
-            rightWidth = rightWidth,
-            height = height
-        )
-    }
-
-    private fun rowsPerPage(layout: Layout): Int {
-        val availableHeight = layout.bottom - poolRowTop(layout) - 36
-        val neededRows = ((filteredItems().size + ITEM_COLUMNS - 1) / ITEM_COLUMNS).coerceAtLeast(1)
-        return (availableHeight / ROW_HEIGHT).coerceIn(1, neededRows.coerceAtMost(20))
-    }
-
-    private data class ItemCell(val x: Int, val y: Int, val width: Int, val controlX: Int)
-
-    private fun itemCell(layout: Layout, index: Int): ItemCell {
-        val innerX = layout.leftX + 8
-        val innerWidth = layout.leftWidth - 16
-        val columnWidth = innerWidth / ITEM_COLUMNS
-        val column = index % ITEM_COLUMNS
-        val row = index / ITEM_COLUMNS
-        val x = innerX + column * columnWidth
-        val width = if (column == ITEM_COLUMNS - 1) innerWidth - columnWidth * column else columnWidth
-        return ItemCell(
-            x = x,
-            y = poolRowTop(layout) + row * ROW_HEIGHT,
-            width = width,
-            controlX = x + width - 44
-        )
-    }
-
-    private fun pageCapacity(layout: Layout): Int = rowsPerPage(layout) * ITEM_COLUMNS
-
-    private fun poolRowTop(layout: Layout): Int = filterAreaBottom + 10
-
-    private fun actionAreaTop(layout: Layout): Int {
-        return layout.bottom - 8 - ((BUTTON_HEIGHT + 4) * ACTION_BUTTON_COUNT)
-    }
-
     private fun visibleItems(): List<EmbarkPoolItem> {
-        val capacity = minusButtons.size.coerceAtLeast(1)
-        return filteredItems().drop(page * capacity).take(capacity)
+        val filtered = catalog.filtered(selectedFilterId)
+        val from = (page * layout.capacity).coerceAtMost(filtered.size)
+        return filtered.subList(from, (from + layout.capacity).coerceAtMost(filtered.size))
     }
 
-    private fun maxPage(capacity: Int): Int = ((filteredItems().size - 1) / capacity.coerceAtLeast(1)).coerceAtLeast(0)
+    private fun maxPage(): Int = layout.maxPage(catalog.filtered(selectedFilterId).size)
 
     private fun slotLabel(item: EmbarkPoolItem): String {
         val label = KitSlot.label(item.slot) ?: return ""
@@ -464,8 +446,6 @@ class EmbarkSelectionScreen(
     private fun rowMetaLabel(item: EmbarkPoolItem, quantity: Int): String {
         val parts = mutableListOf<String>()
         item.category?.takeIf { it.isNotBlank() }?.let(parts::add)
-        parts += "${item.cost} pt"
-        parts += "Picked $quantity/${item.maxPurchases}"
         parts += "Gives ${item.count}"
         slotLabel(item).takeIf { it.isNotBlank() && it != "Inventory" }?.let { parts += it }
         parts += purchaseStateLabel(item, quantity)
@@ -499,77 +479,26 @@ class EmbarkSelectionScreen(
     }
 
     private fun fitText(text: String, maxWidth: Int): String {
+        if (maxWidth <= 0) return ""
         if (text.isBlank() || font.width(text) <= maxWidth) return text
+        if (font.width("...") >= maxWidth) return font.plainSubstrByWidth(text, maxWidth)
         val suffix = "..."
         val width = (maxWidth - font.width(suffix)).coerceAtLeast(0)
         return font.plainSubstrByWidth(text, width).trimEnd() + suffix
     }
 
-    private fun buildFilterButtons(layout: Layout) {
-        val filters = filters()
-        val startX = layout.leftX + 8
-        val maxX = layout.leftX + layout.leftWidth - 8
-        var x = startX
-        var y = layout.top + 42
-
-        filters.forEach { filter ->
-            val buttonWidth = (font.width(filter.label) + 16).coerceIn(58, 110)
-            if (x + buttonWidth > maxX) {
-                x = startX
-                y += BUTTON_HEIGHT + 4
-            }
-            filterButtons += addRenderableWidget(
-                Button.builder(Component.literal(filter.label)) {
-                    selectedFilterId = filter.id
-                    page = 0
-                    refreshButtonState()
-                }.pos(x, y).size(buttonWidth, BUTTON_HEIGHT).build()
-            )
-            x += buttonWidth + 4
+    private fun buildFilterButtons(layout: EmbarkGeometry) {
+        fun step(delta: Int) {
+            if (!useCurrentCatalog()) return
+            val current = filterChoices.indexOfFirst { it.id == selectedFilterId }.coerceAtLeast(0)
+            selectedFilterId = filterChoices[Math.floorMod(current + delta, filterChoices.size)].id
+            page = 0
+            refreshButtonState()
         }
-
-        filterAreaBottom = y + BUTTON_HEIGHT
+        addRenderableWidget(Button.builder(Component.literal("<")) { step(-1) }
+            .pos(layout.leftX + 8, layout.filterTop).size(20, BUTTON_HEIGHT).build())
+        addRenderableWidget(Button.builder(Component.literal(">")) { step(1) }
+            .pos(layout.leftX + layout.leftWidth - 28, layout.filterTop).size(20, BUTTON_HEIGHT).build())
     }
 
-    private fun filters(): List<ItemFilter> {
-        val categories = linkedSetOf<String>()
-        poolItems.forEach { item ->
-            item.category?.trim()?.takeIf { it.isNotEmpty() }?.let(categories::add)
-        }
-        return buildList {
-            add(ItemFilter(RECOMMENDED_FILTER_ID, "Recommended"))
-            add(ItemFilter(ALL_FILTER_ID, "All"))
-            categories.forEach { category ->
-                add(ItemFilter(category.lowercase(), category))
-            }
-        }
-    }
-
-    private fun filteredItems(): List<EmbarkPoolItem> {
-        return when (selectedFilterId) {
-            RECOMMENDED_FILTER_ID -> recommendedItems()
-            ALL_FILTER_ID -> poolItems
-            else -> poolItems.filter { it.category?.trim()?.equals(selectedFilterId, ignoreCase = true) == true }
-        }
-    }
-
-    private fun recommendedItems(): List<EmbarkPoolItem> {
-        val byId = poolItems.associateBy { it.id }
-        val curated = RECOMMENDED_ITEM_IDS.mapNotNull(byId::get)
-        if (curated.size >= RECOMMENDED_ITEM_COUNT) return curated.take(RECOMMENDED_ITEM_COUNT)
-
-        val usedIds = curated.mapTo(linkedSetOf(), EmbarkPoolItem::id)
-        return curated + poolItems.asSequence()
-            .filterNot { it.id in usedIds }
-            .take(RECOMMENDED_ITEM_COUNT - curated.size)
-            .toList()
-    }
-
-    private fun currentFilterCaption(): String {
-        return when (selectedFilterId) {
-            RECOMMENDED_FILTER_ID -> "Starter-friendly picks"
-            ALL_FILTER_ID -> "Full embark pool"
-            else -> filters().firstOrNull { it.id == selectedFilterId }?.label ?: "Filtered"
-        }
-    }
 }

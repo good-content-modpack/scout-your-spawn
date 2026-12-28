@@ -8,6 +8,7 @@ import net.minecraft.nbt.NbtIo
 import net.minecraft.nbt.Tag
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.MinecraftServer
+import net.minecraft.server.level.ServerLevel
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.saveddata.SavedData
 import net.minecraft.world.level.storage.LevelResource
@@ -19,40 +20,59 @@ import java.util.UUID
 internal class MarkerRetirements : SavedData() {
     private val pending = linkedSetOf<PersonalRespawnPoint>()
     private var retryAfter = 0L
+    private var scan: OfflineMarkerScan? = null
+    private var candidates = emptyList<PersonalRespawnPoint>()
 
     fun enqueue(point: PersonalRespawnPoint) { if (pending.add(point)) setDirty() }
 
+    // Invalidate even when a player connects and disconnects entirely between
+    // scan slices: the newly saved ownership would not be in the old snapshot.
+    fun invalidateOwnershipScan() {
+        val old = scan
+        scan = null
+        candidates = emptyList()
+        if (old != null) runCatching { old.close() }
+            .onFailure { LogUtils.getLogger().warn("Cannot close respawn marker ownership scan", it) }
+    }
+
     fun process(server: MinecraftServer) {
         if (pending.isEmpty() || server.overworld().gameTime < retryAfter) return
-        val loaded = pending.mapNotNull { point ->
-            val level = PersonalRespawnService.resolveLevel(server, point.dim) ?: return@mapNotNull null
-            val feet = BlockPos(point.x, point.y, point.z)
-            if (!level.isInWorldBounds(feet)) return@mapNotNull null
-            val pos = feet.below()
-            if (!level.isInWorldBounds(pos) || level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) == null) null
-            else Triple(point, level, pos)
-        }
-        if (loaded.isEmpty()) return
-        // Include legacy/offline owners, not just players observed since this mod update.
-        // Read player records only for a loaded retirement batch, never scan world blocks.
-        val protected = try { retainedSites(server) } catch (e: Exception) {
-            LogUtils.getLogger().warn("Cannot verify respawn marker ownership; leaving blocks intact", e)
+        try {
+            val online = server.playerList.players.associateBy { it.uuid }
+            if (scan?.online?.let { it != online.keys } == true) invalidateOwnershipScan()
+            val batch = scan ?: run {
+                candidates = pending.filter { loadedMarker(server, it) != null }
+                if (candidates.isEmpty()) return
+                OfflineMarkerScan(server.getWorldPath(LevelResource.PLAYER_DATA_DIR), online.keys).also { scan = it }
+            }
+            if (!batch.advance(4)) return
+            val verified = candidates
+            val protected = batch.protected + online.values.mapNotNull { PersonalRespawnService.retainedMarker(it.persistentData) }
+            invalidateOwnershipScan()
+            for (point in verified) {
+                val (level, pos) = loadedMarker(server, point) ?: continue
+                if (point !in protected && level.getBlockState(pos).`is`(RespawnMarker.BLOCK.get()) &&
+                    !level.setBlockAndUpdate(pos, Blocks.CRYING_OBSIDIAN.defaultBlockState())) {
+                    retryAfter = server.overworld().gameTime + 1200
+                    continue
+                }
+                pending.remove(point)
+                setDirty()
+            }
+        } catch (e: Exception) {
+            invalidateOwnershipScan()
+            LogUtils.getLogger().warn("Cannot verify respawn marker ownership; leaving unverified blocks intact", e)
             retryAfter = server.overworld().gameTime + 1200
-            return
-        }
-        for ((point, level, pos) in loaded) {
-            if (point !in protected && level.getBlockState(pos).`is`(RespawnMarker.BLOCK.get()) &&
-                !level.setBlockAndUpdate(pos, Blocks.CRYING_OBSIDIAN.defaultBlockState())) continue
-            pending.remove(point)
-            setDirty()
         }
     }
 
-    private fun retainedSites(server: MinecraftServer): Set<PersonalRespawnPoint> {
-        val online = server.playerList.players.associateBy { it.uuid }
-        val sites = online.values.mapNotNull { PersonalRespawnService.retainedMarker(it.persistentData) }.toMutableSet()
-        sites += retainedOfflineMarkers(server.getWorldPath(LevelResource.PLAYER_DATA_DIR), online.keys)
-        return sites
+    private fun loadedMarker(server: MinecraftServer, point: PersonalRespawnPoint): Pair<ServerLevel, BlockPos>? {
+        val level = PersonalRespawnService.resolveLevel(server, point.dim) ?: return null
+        val feet = BlockPos(point.x, point.y, point.z)
+        if (!level.isInWorldBounds(feet)) return null
+        val pos = feet.below()
+        if (!level.isInWorldBounds(pos) || level.chunkSource.getChunkNow(pos.x shr 4, pos.z shr 4) == null) return null
+        return level to pos
     }
 
     override fun save(tag: CompoundTag): CompoundTag = tag.apply {
@@ -78,20 +98,40 @@ internal class MarkerRetirements : SavedData() {
             }
         }
 
-        internal fun retainedOfflineMarkers(directory: Path, online: Set<UUID>): Set<PersonalRespawnPoint> = buildSet {
-            Files.newDirectoryStream(directory, "*.dat").use { paths ->
-                for (path in paths) {
-                    val basename = path.fileName.toString().removeSuffix(".dat")
-                    val id = try { UUID.fromString(basename) } catch (_: IllegalArgumentException) { continue }
-                    if (id.toString() != basename || id in online) continue
-                    // Fail closed if a real player's saved data is unreadable.
-                    val saved = NbtIo.readCompressed(path.toFile())
-                    check(!saved.contains("ForgeData") || saved.contains("ForgeData", Tag.TAG_COMPOUND.toInt())) {
-                        "Invalid ForgeData for offline player $id"
-                    }
-                    PersonalRespawnService.retainedMarker(saved.getCompound("ForgeData"))?.let(::add)
-                }
-            }
-        }
     }
+}
+
+/** Legacy player data is authoritative until fully scanned; partial results never authorize edits. */
+internal class OfflineMarkerScan(directory: Path, online: Set<UUID>) : AutoCloseable {
+    val online: Set<UUID> = online.toSet()
+    private val stream = Files.newDirectoryStream(directory, "*.dat")
+    private val paths = stream.iterator()
+    private val retained = mutableSetOf<PersonalRespawnPoint>()
+    private var complete = false
+    val protected: Set<PersonalRespawnPoint>
+        get() { check(complete); return retained }
+
+    fun advance(limit: Int): Boolean {
+        require(limit > 0)
+        repeat(limit) {
+            if (!paths.hasNext()) {
+                complete = true
+                return true
+            }
+            val path = paths.next()
+            val basename = path.fileName.toString().removeSuffix(".dat")
+            val id = try { UUID.fromString(basename) } catch (_: IllegalArgumentException) { return@repeat }
+            if (id.toString() != basename || id in online) return@repeat
+            // Fail closed if a real player's saved data is unreadable.
+            val saved = NbtIo.readCompressed(path.toFile())
+            check(!saved.contains("ForgeData") || saved.contains("ForgeData", Tag.TAG_COMPOUND.toInt())) {
+                "Invalid ForgeData for offline player $id"
+            }
+            PersonalRespawnService.retainedMarker(saved.getCompound("ForgeData"))?.let(retained::add)
+        }
+        complete = !paths.hasNext()
+        return complete
+    }
+
+    override fun close() = stream.close()
 }

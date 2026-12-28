@@ -35,6 +35,9 @@ import net.minecraftforge.registries.DeferredRegister
 import net.minecraftforge.registries.ForgeRegistries
 import java.util.UUID
 
+internal fun cacheOpenTransition(open: Boolean, actualViewers: Int): Boolean? =
+    (actualViewers > 0).takeIf { it != open }
+
 /** Public unbreakable access point. Its BE persists only a recovery UUID/page, never items. */
 object RecoveryCache {
     private val blocks = DeferredRegister.create(ForgeRegistries.BLOCKS, ClassSelectorMod.MOD_ID)
@@ -84,13 +87,11 @@ object RecoveryCache {
         }
 
         private val openers = object : ContainerOpenersCounter() {
-            override fun onOpen(level: Level, pos: BlockPos, state: BlockState) {
-                level.setBlock(pos, state.setValue(BlockStateProperties.OPEN, true), Block.UPDATE_CLIENTS)
+            override fun onOpen(level: Level, pos: BlockPos, state: BlockState) = Unit
+            override fun onClose(level: Level, pos: BlockPos, state: BlockState) = Unit
+            override fun openerCountChanged(level: Level, pos: BlockPos, state: BlockState, old: Int, new: Int) {
+                if (level is ServerLevel) repairOpenState(level, new)
             }
-            override fun onClose(level: Level, pos: BlockPos, state: BlockState) {
-                level.setBlock(pos, state.setValue(BlockStateProperties.OPEN, false), Block.UPDATE_CLIENTS)
-            }
-            override fun openerCountChanged(level: Level, pos: BlockPos, state: BlockState, old: Int, new: Int) = Unit
             override fun isOwnContainer(player: Player): Boolean =
                 (player.containerMenu as? ChestMenu)?.container === this@CacheEntity
         }
@@ -104,7 +105,17 @@ object RecoveryCache {
         }
         fun recheckOpeners() {
             val server = level as? ServerLevel ?: return
-            if (!isRemoved) openers.recheckOpeners(server, blockPos, blockState)
+            if (isRemoved || server.getBlockEntity(blockPos) !== this) return
+            openers.recheckOpeners(server, blockPos, blockState)
+            repairOpenState(server, openers.openerCount)
+        }
+
+        private fun repairOpenState(server: ServerLevel, viewers: Int) {
+            if (isRemoved || server.getBlockEntity(blockPos) !== this) return
+            val state = server.getBlockState(blockPos)
+            if (!state.`is`(BLOCK.get())) return
+            val expected = cacheOpenTransition(state.getValue(BlockStateProperties.OPEN), viewers) ?: return
+            server.setBlock(blockPos, state.setValue(BlockStateProperties.OPEN, expected), Block.UPDATE_CLIENTS)
         }
 
         private fun inventory(): NonNullList<ItemStack>? {
@@ -118,6 +129,7 @@ object RecoveryCache {
             super.onLoad()
             val serverLevel = level as? ServerLevel ?: return
             RecoveryRecordData.get(serverLevel.server).repairBinding(this, serverLevel.dimension().location().toString())
+            recheckOpeners()
         }
         override fun canOpen(player: Player): Boolean = inventory() != null && super.canOpen(player)
         override fun getDefaultName(): Component = Component.translatable("container.scout_your_spawn.recovery_cache")

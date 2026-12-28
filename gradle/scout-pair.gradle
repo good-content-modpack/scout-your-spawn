@@ -21,6 +21,7 @@ gradle.projectsEvaluated {
     p.tasks.matching { it.name == 'runGameTestServer' }.configureEach { run ->
         run.classpath += p.files(providers, extras)
         run.args '--mixin.config', 'deaths_door.mixins.json'
+        run.systemProperty 'scout_your_spawn.gametest.requireDoorBridge', 'true'
         run.doLast {
             def log = new File(run.workingDir, 'logs/latest.log').text
             for (scenario in ['direct', 'retry', 'immediate', 'fail-closed', 'watch-return', 'watch-relocate', 'watch-set-here']) {

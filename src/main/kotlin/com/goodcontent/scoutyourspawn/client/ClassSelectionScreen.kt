@@ -1,7 +1,7 @@
 package com.goodcontent.scoutyourspawn.client
 
+import com.goodcontent.scoutyourspawn.embark.SelectionMode
 import com.goodcontent.scoutyourspawn.kit.ClassKit
-import com.goodcontent.scoutyourspawn.kit.KitItem
 import com.goodcontent.scoutyourspawn.kit.KitItemStackFactory
 import com.goodcontent.scoutyourspawn.kit.KitSlot
 import com.goodcontent.scoutyourspawn.kit.KitSlotTarget
@@ -10,19 +10,17 @@ import net.minecraft.client.gui.GuiGraphics
 import net.minecraft.client.gui.components.Button
 import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.gui.screens.inventory.InventoryScreen
+import net.minecraft.client.multiplayer.ClientLevel
+import net.minecraft.client.player.RemotePlayer
 import net.minecraft.network.chat.Component
 import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.entity.Pose
 import net.minecraft.world.item.ItemStack
 import java.util.UUID
 
-class ClassSelectionScreen(private val kits: List<ClassKit>) : Screen(Component.literal("Class Lock-In")) {
+class ClassSelectionScreen(private var kits: List<ClassKit>) : Screen(Component.literal("Class Lock-In")) {
     private companion object {
-        private const val PREVIEW_PROFILE_SEED = "scout_your_spawn-preview"
-        private const val OUTER_PADDING = 14
-        private const val TOP_MARGIN = 28
-        private const val BOTTOM_MARGIN = 16
-        private const val PANEL_GAP = 10
+        private val PREVIEW_ID = UUID.nameUUIDFromBytes("scout_your_spawn-preview".toByteArray())
         private const val PANEL_BACKGROUND = 0xC8141820.toInt()
         private const val PANEL_BORDER = 0xFF33404D.toInt()
         private const val PANEL_ACCENT = 0xFF6E8CA6.toInt()
@@ -31,430 +29,309 @@ class ClassSelectionScreen(private val kits: List<ClassKit>) : Screen(Component.
         private const val TEXT_WARM = 0xE0C58F
         private const val TEXT_GOOD = 0xA7E0A4
         private const val TEXT_BAD = 0xD58A8A
-        private const val BUTTON_HEIGHT = 20
     }
 
-    private data class Layout(
-        val leftX: Int,
-        val centerX: Int,
-        val rightX: Int,
-        val top: Int,
-        val bottom: Int,
-        val leftWidth: Int,
-        val centerWidth: Int,
-        val rightWidth: Int,
-        val height: Int
-    ) {
-        val leftRight: Int get() = leftX + leftWidth
-        val centerRight: Int get() = centerX + centerWidth
-        val rightRight: Int get() = rightX + rightWidth
+    private data class DisplayItem(val stack: ItemStack, val slot: KitSlotTarget, val label: String?)
+    private data class KitPreview(val kit: ClassKit, val level: ClientLevel?, val items: List<DisplayItem>, var model: RemotePlayer? = null)
+
+    private var layout = ClassSelectionGeometry.at(0, 0)
+    private var selectedKitIndex = preferredIndex()
+    private var classPage = 0
+    private var itemPage = 0
+    private var showModel = false
+    private var cached: KitPreview? = null
+    private val classButtons = mutableListOf<Button>()
+    private val actions = mutableListOf<Button>()
+    private var previousClass: Button? = null
+    private var nextClass: Button? = null
+    private var previousItems: Button? = null
+    private var nextItems: Button? = null
+    private var modelButton: Button? = null
+    private var hoveredItem = ItemStack.EMPTY
+
+    private fun preferredIndex(): Int = sequenceOf(ClassSelectionState.previewClassId, ClassSelectionState.lockedClassId)
+        .filterNotNull().map { id -> kits.indexOfFirst { it.id == id } }.firstOrNull { it >= 0 } ?: 0
+
+    private fun applicable(): Boolean = ClassSelectionState.run {
+        activeInCurrentWorld && selectionRequired && !reselectingSpawn && selectionMode == SelectionMode.CLASS
     }
 
-    private var selectedKitIndex: Int = 0
-    private val classButtons: MutableList<Button> = mutableListOf()
-    private var lockClassButton: Button? = null
-    private var unlockClassButton: Button? = null
-    private var lockRespawnButton: Button? = null
-    private var clearRespawnButton: Button? = null
-    private var beginButton: Button? = null
-    private var hoveredItem: ItemStack = ItemStack.EMPTY
+    private fun useCurrentCatalog(): Boolean {
+        val state = ClassSelectionState
+        if (!applicable()) { onClose(); return false }
+        if (kits === state.kits) return true
+        val previous = kits.getOrNull(selectedKitIndex)?.id
+        kits = state.kits
+        selectedKitIndex = kits.indexOfFirst { it.id == previous }.takeIf { it >= 0 } ?: preferredIndex()
+        state.previewClassId = kits.getOrNull(selectedKitIndex)?.id
+        itemPage = 0
+        cached = null
+        rebuildWidgets()
+        return false
+    }
+
+    override fun tick() {
+        super.tick()
+        if (useCurrentCatalog()) refreshWidgets()
+    }
 
     override fun init() {
+        layout = ClassSelectionGeometry.at(width, height)
         classButtons.clear()
-
-        if (kits.isEmpty()) {
-            lockClassButton = null
-            unlockClassButton = null
-            lockRespawnButton = null
-            clearRespawnButton = null
-            beginButton = null
-            return
-        }
-
-        ClassSelectionState.lockedClassId?.let { lockedId ->
-            val lockedIndex = kits.indexOfFirst { it.id == lockedId }
-            if (lockedIndex >= 0) {
-                selectedKitIndex = lockedIndex
+        actions.clear()
+        previousClass = null; nextClass = null; previousItems = null; nextItems = null; modelButton = null
+        if (kits.isEmpty() || !layout.usable) return
+        selectedKitIndex = selectedKitIndex.coerceIn(0, kits.lastIndex)
+        ClassSelectionState.previewClassId = kits[selectedKitIndex].id
+        classPage = ClassSelectionGeometry.pageFor(selectedKitIndex, layout.classCapacity)
+        val classes = layout.classes
+        repeat(layout.classCapacity) { slot ->
+            classButtons += button("", classes.x + 8, classes.contentTop + slot * ClassSelectionGeometry.ROW_STRIDE, classes.width - 16) {
+                val index = classPage * layout.classCapacity + slot
+                if (index in kits.indices) {
+                    selectedKitIndex = index
+                    ClassSelectionState.previewClassId = kits[index].id
+                    itemPage = 0
+                    cached = null
+                }
+                refreshWidgets()
             }
         }
-        selectedKitIndex = selectedKitIndex.coerceIn(0, kits.lastIndex)
-
-        val layout = computeLayout()
-        val listButtonX = layout.leftX + 8
-        val listButtonWidth = layout.leftWidth - 16
-        val listTop = layout.top + 34
-
-        kits.forEachIndexed { index, kit ->
-            val y = listTop + index * (BUTTON_HEIGHT + 4)
-            val button = addRenderableWidget(
-                Button.builder(Component.literal(kit.title)) {
-                    selectedKitIndex = index
-                    refreshButtonState()
-                }.pos(listButtonX, y).size(listButtonWidth, BUTTON_HEIGHT).build()
-            )
-            classButtons += button
+        previousClass = button("<", classes.x + 8, classes.navY, 20) { jumpClasses(-1) }
+        nextClass = button(">", classes.x + classes.width - 28, classes.navY, 20) { jumpClasses(1) }
+        val detail = layout.detail
+        previousItems = button("<", detail.x + 8, detail.navY, 20) { jumpItems(-1) }
+        nextItems = button(">", detail.x + detail.width - 28, detail.navY, 20) { jumpItems(1) }
+        if (layout.preview == null) modelButton = button("Model", detail.x + detail.width - 52, detail.top + 1, 48, 17) {
+            showModel = !showModel
+            refreshWidgets()
         }
-
-        val actionX = layout.rightX + 8
-        val actionWidth = layout.rightWidth - 16
-        val actionBottom = layout.bottom - 8
-
-        beginButton = addRenderableWidget(
-            Button.builder(Component.literal("Begin")) {
-                val classId = ClassSelectionState.lockedClassId ?: return@builder
-                if (!ClientOnboardingActions.submitClassSelection(classId)) return@builder
-                onClose()
-            }.pos(actionX, actionBottom - BUTTON_HEIGHT).size(actionWidth, BUTTON_HEIGHT).build()
-        )
-
-        clearRespawnButton = addRenderableWidget(
-            Button.builder(Component.literal("Unlock Respawn")) {
-                ClientOnboardingActions.clearLockedRespawn()
-                refreshButtonState()
-            }.pos(actionX, actionBottom - (BUTTON_HEIGHT + 4) * 2).size(actionWidth, BUTTON_HEIGHT).build()
-        )
-
-        lockRespawnButton = addRenderableWidget(
-            Button.builder(Component.literal("Lock Current Respawn")) {
-                if (!ClientOnboardingActions.lockCurrentRespawn(minecraft ?: return@builder)) return@builder
-                refreshButtonState()
-            }.pos(actionX, actionBottom - (BUTTON_HEIGHT + 4) * 3).size(actionWidth, BUTTON_HEIGHT).build()
-        )
-
-        unlockClassButton = addRenderableWidget(
-            Button.builder(Component.literal("Unlock Class")) {
-                ClassSelectionState.lockedClassId = null
-                refreshButtonState()
-            }.pos(actionX, actionBottom - (BUTTON_HEIGHT + 4) * 4).size(actionWidth, BUTTON_HEIGHT).build()
-        )
-
-        lockClassButton = addRenderableWidget(
-            Button.builder(Component.literal("Lock Selected Class")) {
-                val selected = kits.getOrNull(selectedKitIndex) ?: return@builder
-                ClassSelectionState.lockedClassId = selected.id
-                refreshButtonState()
-            }.pos(actionX, actionBottom - (BUTTON_HEIGHT + 4) * 5).size(actionWidth, BUTTON_HEIGHT).build()
-        )
-
-        refreshButtonState()
+        action(0, "Lock Class") { ClassSelectionState.lockedClassId = kits.getOrNull(selectedKitIndex)?.id }
+        action(1, "Unlock Class") { ClassSelectionState.lockedClassId = null }
+        action(2, "Lock Spawn") { minecraft?.let(ClientOnboardingActions::lockCurrentRespawn) }
+        action(3, "Unlock Spawn") { ClientOnboardingActions.clearLockedRespawn() }
+        action(4, "Begin") {
+            val id = ClassSelectionState.lockedClassId ?: return@action
+            if (ClientOnboardingActions.submitClassSelection(id)) onClose()
+        }
+        refreshWidgets()
     }
 
-    private fun refreshButtonState() {
+    private fun action(index: Int, title: String, click: () -> Unit) {
+        val box = layout.action(index)
+        actions += button(title, box.x, box.y, box.width) { click(); refreshWidgets() }
+    }
+
+    private fun button(label: String, x: Int, y: Int, w: Int, h: Int = 20, click: () -> Unit): Button =
+        addRenderableWidget(Button.builder(Component.literal(fit(label, w - 6))) {
+            if (useCurrentCatalog()) click()
+        }.pos(x, y).size(w, h).build())
+
+    private fun jumpClasses(delta: Int) {
+        classPage = (classPage + delta).coerceIn(0, ClassSelectionGeometry.lastPage(kits.size, layout.classCapacity))
+        refreshWidgets()
+    }
+
+    private fun jumpItems(delta: Int) {
+        itemPage = (itemPage + delta).coerceIn(0, ClassSelectionGeometry.lastPage(activePreview()?.items?.size ?: 0, layout.grid.capacity))
+        refreshWidgets()
+    }
+
+    private fun refreshWidgets() {
+        if (actions.isEmpty()) return
+        val state = ClassSelectionState
         val selected = kits.getOrNull(selectedKitIndex)
-        val lockedClassId = ClassSelectionState.lockedClassId
-        val lockedRespawn = ClassSelectionState.lockedRespawn
-
-        classButtons.forEachIndexed { index, button ->
-            val kit = kits[index]
-            val marker = buildString {
-                if (index == selectedKitIndex) append("> ")
-                if (kit.id == lockedClassId) append("[L] ")
-            }
-            button.message = Component.literal(marker + kit.title)
-            button.active = index != selectedKitIndex
+        for ((slot, button) in classButtons.withIndex()) {
+            val index = classPage * layout.classCapacity + slot
+            val kit = kits.getOrNull(index)
+            button.visible = kit != null
+            button.active = kit != null && index != selectedKitIndex
+            val prefix = (if (index == selectedKitIndex) "> " else "") + (if (kit?.id == state.lockedClassId) "[L] " else "")
+            button.message = Component.literal(fit(prefix + kit?.title.orEmpty(), button.width - 8))
         }
-
-        lockClassButton?.active = ClassSelectionState.activeInCurrentWorld && selected != null && selected.id != lockedClassId
-        unlockClassButton?.active = ClassSelectionState.activeInCurrentWorld && lockedClassId != null
-        lockRespawnButton?.active = ClassSelectionState.activeInCurrentWorld
-        clearRespawnButton?.active = ClassSelectionState.activeInCurrentWorld && lockedRespawn != null
-        beginButton?.active = ClassSelectionState.activeInCurrentWorld && lockedClassId != null && lockedRespawn != null
+        previousClass?.active = classPage > 0
+        nextClass?.active = classPage < ClassSelectionGeometry.lastPage(kits.size, layout.classCapacity)
+        val itemLastPage = ClassSelectionGeometry.lastPage(activePreview()?.items?.size ?: 0, layout.grid.capacity)
+        itemPage = itemPage.coerceIn(0, itemLastPage)
+        val showingItems = layout.preview != null || !showModel
+        previousItems?.visible = showingItems
+        nextItems?.visible = showingItems
+        previousItems?.active = showingItems && itemPage > 0
+        nextItems?.active = showingItems && itemPage < itemLastPage
+        modelButton?.message = Component.literal(if (showModel) "Items" else "Model")
+        actions[0].active = selected != null && state.lockedClassId != selected.id
+        actions[1].active = state.lockedClassId != null
+        actions[2].active = true
+        actions[3].active = state.lockedRespawn != null
+        actions[4].active = state.canBeginLockedClass()
     }
 
     override fun render(gui: GuiGraphics, mouseX: Int, mouseY: Int, partialTick: Float) {
         renderBackground(gui)
         hoveredItem = ItemStack.EMPTY
-
         gui.fill(0, 0, width, height, 0xE10A0D12.toInt())
         gui.drawCenteredString(font, title, width / 2, 10, TEXT_PRIMARY)
-
-        if (kits.isEmpty()) {
-            gui.drawCenteredString(font, Component.literal("No classes available."), width / 2, height / 2 - 10, TEXT_BAD)
-            gui.drawCenteredString(font, Component.literal("Ask an admin to configure class kits."), width / 2, height / 2 + 4, TEXT_MUTED)
-            super.render(gui, mouseX, mouseY, partialTick)
+        if (!applicable() || kits !== ClassSelectionState.kits) return
+        val data = activePreview()
+        if (data == null || !layout.usable) {
+            val notice = if (kits.isEmpty()) "No classes available." else "Make the window larger to choose a class."
+            gui.drawCenteredString(font, notice, width / 2, height / 2, TEXT_MUTED)
             return
         }
+        val classes = layout.classes
+        drawPanel(gui, classes, "Classes")
+        gui.drawCenteredString(font, "${classPage + 1} / ${ClassSelectionGeometry.lastPage(kits.size, layout.classCapacity) + 1}",
+            classes.x + classes.width / 2, classes.navY + 6, TEXT_MUTED)
 
-        val selected = kits[selectedKitIndex]
-        val layout = computeLayout()
-
-        drawPanel(gui, layout.leftX, layout.top, layout.leftWidth, layout.height, "Classes")
-        drawPanel(gui, layout.centerX, layout.top, layout.centerWidth, layout.height, "Selected Class")
-        drawPanel(gui, layout.rightX, layout.top, layout.rightWidth, layout.height, "Lock-In Checklist")
-
-        renderLeftPanel(gui, layout)
-        renderCenterPanel(gui, layout, selected, mouseX, mouseY)
-        renderRightPanel(gui, layout, selected, mouseX, mouseY)
-
-        hoveredItem.takeIf { !it.isEmpty }?.let {
-            gui.renderTooltip(font, it, mouseX, mouseY)
+        drawPanel(gui, layout.detail, if (layout.preview == null && showModel) "Class Model" else "Selected Class")
+        if (layout.preview == null && showModel) renderModel(gui, layout.detail, data, mouseX, mouseY)
+        else renderDetails(gui, data, mouseX, mouseY)
+        layout.preview?.let { panel ->
+            drawPanel(gui, panel, "Equipment Preview")
+            renderModel(gui, panel, data, mouseX, mouseY)
         }
-
+        renderStatus(gui)
         super.render(gui, mouseX, mouseY, partialTick)
+        if (!hoveredItem.isEmpty) gui.renderTooltip(font, hoveredItem, mouseX, mouseY)
     }
 
     override fun isPauseScreen(): Boolean = false
 
-    private fun renderLeftPanel(gui: GuiGraphics, layout: Layout) {
-        val lockedTitle = kits.firstOrNull { it.id == ClassSelectionState.lockedClassId }?.title ?: "None"
-        gui.drawString(font, Component.literal("Locked: $lockedTitle"), layout.leftX + 8, layout.bottom - 18, TEXT_MUTED)
-    }
-
-    private fun renderCenterPanel(gui: GuiGraphics, layout: Layout, kit: ClassKit, mouseX: Int, mouseY: Int) {
-        val innerX = layout.centerX + 10
-        val innerWidth = layout.centerWidth - 20
-        var y = layout.top + 10
-
-        gui.drawString(font, Component.literal(kit.title), innerX, y, TEXT_PRIMARY)
-        y += 15
-        gui.drawString(font, Component.literal(kit.blurb), innerX, y, TEXT_WARM)
-        y += 18
-
-        y += renderWrappedBlock(gui, Component.literal(kit.description), innerX, y, innerWidth, 5, TEXT_MUTED)
-        y += 8
-
-        gui.drawString(font, Component.literal("Flow"), innerX, y, TEXT_PRIMARY)
-        y += 12
-        y += renderWrappedBlock(
-            gui,
-            Component.literal("1. Choose and lock a class. 2. Scout in spectator, reopen with ${ClientModEvents.openClassMenuKey.translatedKeyMessage.string}, and lock your respawn. 3. Press Begin once or Shift+${ClientModEvents.openClassMenuKey.translatedKeyMessage.string} to confirm."),
-            innerX,
-            y,
-            innerWidth,
-            6,
-            TEXT_WARM
-        )
-        y += 12
-
-        val itemsHeaderY = y
-        gui.drawString(font, Component.literal("Kit Items"), innerX, itemsHeaderY, TEXT_PRIMARY)
-        val itemsBoxY = itemsHeaderY + 12
-        val itemsBoxHeight = layout.bottom - itemsBoxY - 10
-        gui.fill(innerX - 2, itemsBoxY - 2, innerX + innerWidth + 2, itemsBoxY + itemsBoxHeight, 0x5511141A)
-        renderKitItems(gui, kit, innerX + 6, itemsBoxY + 6, innerWidth - 12, itemsBoxHeight - 12, mouseX, mouseY)
-    }
-
-    private fun renderRightPanel(gui: GuiGraphics, layout: Layout, kit: ClassKit, mouseX: Int, mouseY: Int) {
-        val innerX = layout.rightX + 10
-        val innerWidth = layout.rightWidth - 20
-        val previewBoxTop = layout.top + 10
-        val previewBoxHeight = 116
-        val previewBoxBottom = previewBoxTop + previewBoxHeight
-
-        gui.fill(innerX - 2, previewBoxTop - 2, innerX + innerWidth + 2, previewBoxBottom, 0x5511141A)
-        gui.drawCenteredString(font, Component.literal("Preview"), innerX + innerWidth / 2, previewBoxTop + 4, TEXT_PRIMARY)
-        buildPreviewPlayer(kit)?.let { previewPlayer ->
-            InventoryScreen.renderEntityInInventoryFollowsMouse(
-                gui,
-                innerX + innerWidth / 2,
-                previewBoxBottom - 10,
-                42,
-                (innerX + innerWidth / 2 - mouseX).toFloat(),
-                (previewBoxBottom - 48 - mouseY).toFloat(),
-                previewPlayer
-            )
+    private fun renderDetails(gui: GuiGraphics, preview: KitPreview, mouseX: Int, mouseY: Int) {
+        val panel = layout.detail
+        val grid = layout.grid
+        val x = panel.x + 8
+        val textWidth = panel.width - 16
+        var y = panel.contentTop
+        gui.drawString(font, fit(preview.kit.title, textWidth), x, y, TEXT_PRIMARY)
+        y += 11
+        fun wrap(text: String, maxLines: Int, color: Int) {
+            val lines = minOf(maxLines, ((grid.y - 3 - y) / 10).coerceAtLeast(0))
+            if (lines == 0 || text.isBlank()) return
+            font.split(Component.literal(text), textWidth).take(lines).forEach {
+                gui.drawString(font, it, x, y, color)
+                y += 10
+            }
         }
+        wrap(preview.kit.blurb, 2, TEXT_WARM)
+        wrap(preview.kit.description, 6, TEXT_MUTED)
 
-        var y = previewBoxBottom + 10
-        val lockedClass = kits.firstOrNull { it.id == ClassSelectionState.lockedClassId }
-        val lockedRespawn = ClassSelectionState.lockedRespawn
-        val currentPlayer = minecraft?.player
-        val currentDim = currentPlayer?.level()?.dimension()?.location()?.toString() ?: "unknown"
-        val currentCoords = currentPlayer?.let { "${it.blockX} ${it.blockY} ${it.blockZ}" } ?: "unknown"
+        val from = itemPage * grid.capacity
+        val end = minOf(from + grid.capacity, preview.items.size)
+        for (index in from until end) {
+            val entry = preview.items[index]
+            val itemX = grid.x(index - from)
+            val itemY = grid.y(index - from)
+            gui.renderFakeItem(entry.stack, itemX, itemY)
+            gui.renderItemDecorations(font, entry.stack, itemX, itemY)
+            entry.label?.let { gui.drawString(font, fit(it, ClassSelectionGeometry.ITEM_CELL - 2), itemX, itemY + 17, TEXT_MUTED) }
+            if (mouseX in itemX until itemX + 16 && mouseY in itemY until itemY + 16) hoveredItem = entry.stack
+        }
+        val totalPages = ClassSelectionGeometry.lastPage(preview.items.size, grid.capacity) + 1
+        val invalid = preview.kit.items.size - preview.items.size
+        val pageLabel = "${itemPage + 1}/$totalPages" + if (invalid > 0) " · $invalid invalid" else ""
+        gui.drawCenteredString(font, fit(pageLabel, panel.width - 62), panel.x + panel.width / 2, panel.navY + 6,
+            if (invalid > 0) TEXT_BAD else TEXT_MUTED)
+    }
 
-        gui.drawString(font, Component.literal("Status"), innerX, y, TEXT_PRIMARY)
-        y += 12
-        y += renderStatusBlock(gui, innerX, innerWidth, y, "Class lock", lockedClass?.title ?: "Missing", lockedClass != null)
-        y += 4
-        y += renderStatusBlock(gui, innerX, innerWidth, y, "Respawn lock", lockedRespawn?.let { "${it.x} ${it.y} ${it.z}" } ?: "Missing", lockedRespawn != null)
-        y += 10
-
-        gui.drawString(font, Component.literal("Current spot"), innerX, y, TEXT_PRIMARY)
-        y += 12
-        y += renderWrappedBlock(gui, Component.literal(currentDim), innerX, y, innerWidth, 2, TEXT_MUTED)
-        y += 2
-        gui.drawString(font, Component.literal(currentCoords), innerX, y, TEXT_MUTED)
-        y += 16
-
-        gui.drawString(font, Component.literal("Locked respawn"), innerX, y, TEXT_PRIMARY)
-        y += 12
-        if (lockedRespawn == null) {
-            gui.drawString(font, Component.literal("Not locked yet."), innerX, y, TEXT_BAD)
+    private fun renderStatus(gui: GuiGraphics) {
+        val y = layout.statusY
+        val state = ClassSelectionState
+        val lock = state.lockedRespawn
+        val lockedClass = kits.firstOrNull { it.id == state.lockedClassId }?.title
+        val statusWidth = if (layout.preview != null) (width - 36) / 2 else width - 28
+        gui.drawString(font, fit("Class: ${lockedClass ?: "not locked"}", statusWidth), 14, y, if (lockedClass == null) TEXT_BAD else TEXT_GOOD)
+        if (lock != null) {
+            gui.drawString(font, fit("Locked spawn: ${lock.dim}", statusWidth), 14, y + 10, TEXT_GOOD)
+            gui.drawString(font, "${lock.x} ${lock.y} ${lock.z}", 14, y + 20, TEXT_GOOD)
         } else {
-            y += renderWrappedBlock(gui, Component.literal(lockedRespawn.dim), innerX, y, innerWidth, 2, TEXT_GOOD)
-            y += 2
-            gui.drawString(font, Component.literal("${lockedRespawn.x} ${lockedRespawn.y} ${lockedRespawn.z}"), innerX, y, TEXT_GOOD)
+            gui.drawString(font, "Spawn not locked", 14, y + 10, TEXT_BAD)
+            val player = minecraft?.player
+            if (player != null) gui.drawString(font, fit("Here: ${player.blockX} ${player.blockY} ${player.blockZ}", statusWidth), 14, y + 20, TEXT_MUTED)
+        }
+        if (layout.preview != null) minecraft?.player?.let { player ->
+            val x = 22 + statusWidth
+            gui.drawString(font, "Current spot", x, y, TEXT_PRIMARY)
+            gui.drawString(font, fit(player.level().dimension().location().toString(), statusWidth), x, y + 10, TEXT_MUTED)
+            gui.drawString(font, "${player.blockX} ${player.blockY} ${player.blockZ}", x, y + 20, TEXT_MUTED)
         }
     }
 
-    private fun renderStatusBlock(gui: GuiGraphics, x: Int, width: Int, y: Int, label: String, value: String, ready: Boolean): Int {
-        val color = if (ready) TEXT_GOOD else TEXT_BAD
-        gui.drawString(font, Component.literal(label), x, y, TEXT_MUTED)
-        return 10 + renderWrappedBlock(gui, Component.literal(value), x, y + 10, width, 2, color)
-    }
-
-    private fun renderWrappedBlock(
-        gui: GuiGraphics,
-        text: Component,
-        x: Int,
-        y: Int,
-        width: Int,
-        maxLines: Int,
-        color: Int
-    ): Int {
-        val lines = font.split(text, width).take(maxLines)
-        lines.forEachIndexed { index, line ->
-            gui.drawString(font, line, x, y + index * 10, color)
-        }
-        return lines.size * 10
-    }
-
-    private fun renderKitItems(
-        gui: GuiGraphics,
-        kit: ClassKit,
-        startX: Int,
-        startY: Int,
-        availableWidth: Int,
-        availableHeight: Int,
-        mouseX: Int,
-        mouseY: Int
-    ) {
-        val displayItems = kit.items.mapNotNull(::toDisplayEntry)
-        val cellWidth = 28
-        val cellHeight = 28
-        val columns = (availableWidth / cellWidth).coerceIn(4, 6)
-        val rows = (availableHeight / cellHeight).coerceAtLeast(1)
-        val visibleCount = (columns * rows).coerceAtMost(displayItems.size)
-
-        displayItems.take(visibleCount).forEachIndexed { index, entry ->
-            val x = startX + (index % columns) * cellWidth
-            val y = startY + (index / columns) * cellHeight
-
-            gui.renderFakeItem(entry.stack, x, y)
-            gui.renderItemDecorations(font, entry.stack, x, y)
-
-            entry.slotLabel?.let { slotLabel ->
-                gui.drawCenteredString(font, Component.literal(slotLabel), x + 8, y + 18, TEXT_MUTED)
+    private fun renderModel(gui: GuiGraphics, panel: ClassSelectionGeometry.Panel, data: KitPreview, mouseX: Int, mouseY: Int) {
+        val level = data.level ?: return
+        val model = data.model ?: RemotePlayer(level, GameProfile(PREVIEW_ID, minecraft?.player?.gameProfile?.name ?: "Preview")).apply {
+            setPos(0.0, 0.0, 0.0)
+            setOnGround(true)
+            setInvisible(false)
+            setPose(Pose.STANDING)
+            previewEquipmentIndices(data.items.map { it.slot }).forEach { (slot, index) ->
+                setItemSlot(slot, data.items[index].stack.copy())
             }
-
-            if (mouseX in x until (x + 16) && mouseY in y until (y + 16)) {
-                hoveredItem = entry.stack
-            }
-        }
-
-        val hiddenCount = displayItems.size - visibleCount
-        if (hiddenCount > 0) {
-            gui.drawString(font, Component.literal("+$hiddenCount more item${if (hiddenCount == 1) "" else "s"}"), startX, startY + rows * cellHeight + 2, TEXT_MUTED)
-        }
-
-        val invalidCount = kit.items.size - displayItems.size
-        if (invalidCount > 0) {
-            gui.drawString(font, Component.literal("$invalidCount invalid item${if (invalidCount == 1) "" else "s"}"), startX + 82, startY + rows * cellHeight + 2, TEXT_BAD)
+        }.also { data.model = it }
+        val size = minOf(42, (panel.height - 29) * 2 / 5, panel.width / 3)
+        val x = panel.x + panel.width / 2
+        val bottom = panel.bottom - 8
+        gui.enableScissor(panel.x + 2, panel.contentTop, panel.x + panel.width - 2, panel.bottom - 2)
+        try {
+            InventoryScreen.renderEntityInInventoryFollowsMouse(gui, x, bottom, size,
+                (x - mouseX).toFloat(), (bottom - size - mouseY).toFloat(), model)
+        } finally {
+            gui.disableScissor()
         }
     }
 
-    private fun drawPanel(gui: GuiGraphics, x: Int, y: Int, width: Int, height: Int, label: String) {
-        gui.fill(x, y, x + width, y + height, PANEL_BACKGROUND)
-        gui.fill(x, y, x + width, y + 1, PANEL_BORDER)
-        gui.fill(x, y + height - 1, x + width, y + height, PANEL_BORDER)
-        gui.fill(x, y, x + 1, y + height, PANEL_BORDER)
-        gui.fill(x + width - 1, y, x + width, y + height, PANEL_BORDER)
-        gui.fill(x, y, x + width, y + 18, 0x66243340)
-        gui.fill(x, y + 18, x + width, y + 19, PANEL_ACCENT)
-        gui.drawString(font, Component.literal(label), x + 8, y + 5, TEXT_PRIMARY)
-    }
-
-    private fun computeLayout(): Layout {
-        val fullWidth = width - OUTER_PADDING * 2
-        val leftWidth = (fullWidth / 5).coerceIn(132, 154)
-        var rightWidth = (fullWidth / 4).coerceIn(180, 208)
-        var centerWidth = fullWidth - leftWidth - rightWidth - PANEL_GAP * 2
-
-        if (centerWidth < 230) {
-            val recovered = (230 - centerWidth).coerceAtMost(rightWidth - 160)
-            rightWidth -= recovered
-            centerWidth += recovered
+    private fun activePreview(): KitPreview? {
+        val kit = kits.getOrNull(selectedKitIndex) ?: return null
+        val level = minecraft?.level
+        cached?.takeIf { it.kit === kit && it.level === level }?.let { return it }
+        val items = kit.items.mapNotNull { item ->
+            val stack = KitItemStackFactory.create(item.item, item.count) ?: return@mapNotNull null
+            DisplayItem(stack, KitSlot.parse(item.slot), KitSlot.label(item.slot))
         }
-
-        val top = TOP_MARGIN
-        val height = height - TOP_MARGIN - BOTTOM_MARGIN
-        val leftX = OUTER_PADDING
-        val centerX = leftX + leftWidth + PANEL_GAP
-        val rightX = centerX + centerWidth + PANEL_GAP
-
-        return Layout(
-            leftX = leftX,
-            centerX = centerX,
-            rightX = rightX,
-            top = top,
-            bottom = top + height,
-            leftWidth = leftWidth,
-            centerWidth = centerWidth,
-            rightWidth = rightWidth,
-            height = height
-        )
+        return KitPreview(kit, level, items).also { cached = it }
     }
 
-    private fun buildPreviewPlayer(kit: ClassKit): net.minecraft.client.player.RemotePlayer? {
-        val mc = minecraft ?: return null
-        val level = mc.level ?: return null
-        val localPlayer = mc.player
-        val baseProfile = localPlayer?.gameProfile
-        val previewProfile = GameProfile(UUID.nameUUIDFromBytes(PREVIEW_PROFILE_SEED.toByteArray()), baseProfile?.name ?: "Preview")
-        val preview = net.minecraft.client.player.RemotePlayer(level, previewProfile)
-
-        preview.setPos(0.0, 0.0, 0.0)
-        preview.setOnGround(true)
-        preview.setInvisible(false)
-        preview.setPose(Pose.STANDING)
-        preview.setXRot(0f)
-        preview.setYRot(0f)
-        preview.setYHeadRot(0f)
-        preview.setYBodyRot(0f)
-
-        kit.items.forEachIndexed { index, item ->
-            equipPreviewItem(preview, item, index)
-        }
-        return preview
+    private fun drawPanel(gui: GuiGraphics, panel: ClassSelectionGeometry.Panel, label: String) {
+        val x = panel.x
+        val y = panel.top
+        val right = x + panel.width
+        gui.fill(x, y, right, panel.bottom, PANEL_BORDER)
+        gui.fill(x + 1, y + 1, right - 1, panel.bottom - 1, PANEL_BACKGROUND)
+        gui.fill(x, y, right, y + 18, 0x66243340)
+        gui.fill(x, y + 18, right, y + 19, PANEL_ACCENT)
+        gui.drawString(font, fit(label, panel.width - 16), x + 8, y + 5, TEXT_PRIMARY)
     }
 
-    private fun equipPreviewItem(player: net.minecraft.client.player.RemotePlayer, kitItem: KitItem, index: Int) {
-        val stack = resolveStack(kitItem) ?: return
-        when (val slotTarget = KitSlot.parse(kitItem.slot)) {
-            KitSlotTarget.Inventory -> {
-                if (index == previewMainhandItemIndex()) {
-                    player.setItemSlot(EquipmentSlot.MAINHAND, stack)
-                }
-            }
-            is KitSlotTarget.Hotbar -> {
-                if (index == previewMainhandItemIndex()) {
-                    player.setItemSlot(EquipmentSlot.MAINHAND, stack)
-                }
-            }
-            KitSlotTarget.Offhand -> player.setItemSlot(EquipmentSlot.OFFHAND, stack)
-            is KitSlotTarget.Armor -> player.setItemSlot(slotTarget.slot, stack)
-            is KitSlotTarget.Curio -> {}
-            is KitSlotTarget.Unknown -> {}
+    private fun fit(text: String, w: Int): String {
+        if (w <= 0) return ""
+        if (font.width(text) <= w) return text
+        val suffix = "..."
+        if (font.width(suffix) >= w) return font.plainSubstrByWidth(text, w)
+        return font.plainSubstrByWidth(text, w - font.width(suffix)).trimEnd() + suffix
+    }
+}
+
+internal fun previewEquipmentIndices(slots: List<KitSlotTarget>): Map<EquipmentSlot, Int> {
+    val equipped = linkedMapOf<EquipmentSlot, Int>()
+    val main = previewMainHandIndex(slots)
+    if (main >= 0) equipped[EquipmentSlot.MAINHAND] = main
+    slots.forEachIndexed { index, slot ->
+        when (slot) {
+            KitSlotTarget.Offhand -> equipped.putIfAbsent(EquipmentSlot.OFFHAND, index)
+            is KitSlotTarget.Armor -> equipped.putIfAbsent(slot.slot, index)
+            else -> Unit
         }
     }
+    return equipped
+}
 
-    private fun previewMainhandItemIndex(): Int {
-        val items = kits.getOrNull(selectedKitIndex)?.items ?: return -1
-        val exactHotbar = items.indexOfFirst { KitSlot.parse(it.slot) == KitSlotTarget.Hotbar(0) }
-        if (exactHotbar >= 0) return exactHotbar
-        val anyHotbar = items.indexOfFirst { KitSlot.parse(it.slot) is KitSlotTarget.Hotbar }
-        if (anyHotbar >= 0) return anyHotbar
-        return items.indexOfFirst { KitSlot.parse(it.slot) == KitSlotTarget.Inventory }
+internal fun previewMainHandIndex(slots: List<KitSlotTarget>): Int {
+    var fallbackInventory = -1
+    var fallbackHotbar = -1
+    for ((index, slot) in slots.withIndex()) {
+        if (slot == KitSlotTarget.Hotbar(0)) return index
+        if (fallbackHotbar < 0 && slot is KitSlotTarget.Hotbar) fallbackHotbar = index
+        if (fallbackInventory < 0 && slot == KitSlotTarget.Inventory) fallbackInventory = index
     }
-
-    private fun toDisplayEntry(kitItem: KitItem): DisplayItemEntry? {
-        val stack = resolveStack(kitItem) ?: return null
-        return DisplayItemEntry(stack, KitSlot.label(kitItem.slot))
-    }
-
-    private fun resolveStack(kitItem: KitItem): ItemStack? {
-        return KitItemStackFactory.create(kitItem.item, kitItem.count)
-    }
-
-    private data class DisplayItemEntry(val stack: ItemStack, val slotLabel: String?)
+    return if (fallbackHotbar >= 0) fallbackHotbar else fallbackInventory
 }

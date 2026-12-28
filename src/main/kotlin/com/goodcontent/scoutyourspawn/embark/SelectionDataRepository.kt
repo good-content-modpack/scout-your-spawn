@@ -2,6 +2,9 @@ package com.goodcontent.scoutyourspawn.embark
 
 import com.goodcontent.scoutyourspawn.kit.ClassKit
 import com.goodcontent.scoutyourspawn.kit.ClassKitRepository
+import com.goodcontent.scoutyourspawn.kit.KitItemStackFactory
+import com.goodcontent.scoutyourspawn.ClassSelectorScope
+import com.goodcontent.scoutyourspawn.network.SyncClassesPacket
 import com.goodcontent.lineage.PrestigePerks
 import net.minecraft.server.MinecraftServer
 import net.minecraftforge.fml.ModList
@@ -51,19 +54,44 @@ object SelectionDataRepository {
         val configured = EmbarkConfigRepository.load()
         if (configured.mode == SelectionMode.PROGRESSION && !ModList.get().isLoaded("lineage")) {
             logger.warn("Scout Your Spawn progression mode configured without lineage; using spawn-only selection")
-            return spawnOnlyFallback(configured).also { cached = it }
+            return publish(server, spawnOnlyFallback(configured))
         }
         if (configured.mode != SelectionMode.PROGRESSION) {
-            val kits = when (configured.mode) {
-                SelectionMode.CLASS -> ClassKitRepository.load()
-                SelectionMode.NONE, SelectionMode.EMBARK_POINTS -> ClassKitRepository.get()
-                SelectionMode.PROGRESSION -> error("unreachable")
-            }
-            return SelectionData(configured.mode, kits, configured).also { cached = it }
+            return publish(server, configuredSelection(configured, ClassKitRepository::load))
         }
 
         val allKits = ClassKitRepository.load()
-        return resolveProgression(configured, allKits, WorldLifecyclePolicy.resolve(server)).also { cached = it }
+        return publish(server, resolveProgression(configured, allKits, WorldLifecyclePolicy.resolve(server)))
+    }
+
+    private fun publish(server: MinecraftServer, candidate: SelectionData): SelectionData {
+        val active = ClassSelectorScope.isActiveIn(server)
+        val effective = if (active && candidate.mode == SelectionMode.EMBARK_POINTS) {
+            candidate.copy(embarkSettings = effectiveEmbarkPool(candidate.embarkSettings) { item ->
+                val available = KitItemStackFactory.create(item.item, 1) != null
+                if (!available) logger.warn("Ignoring unavailable Embark item '{}' ({})", item.id, item.item)
+                available
+            })
+        } else candidate
+        // Check exactly the payload this generation can send before replacing the live snapshot.
+        SyncClassesPacket.fromSelectionData(active, effective)
+        cached = effective
+        return effective
+    }
+
+    internal fun effectiveEmbarkPool(settings: EmbarkSettings, available: (EmbarkPoolItem) -> Boolean): EmbarkSettings {
+        if (settings.mode != SelectionMode.EMBARK_POINTS) return settings
+        val eligible = settings.items.filter { it.count in 1..EmbarkPurchaseService.MAX_GRANTED_ITEMS && available(it) }
+        require(eligible.any { it.cost in 1..settings.pointQuota && it.maxPurchases > 0 }) {
+            "Active Embark catalog has no available purchase within its ${settings.pointQuota}-point budget"
+        }
+        return settings.copy(items = eligible)
+    }
+
+    internal fun configuredSelection(configured: EmbarkSettings, loadKits: () -> List<ClassKit>): SelectionData {
+        require(configured.mode != SelectionMode.PROGRESSION)
+        val kits = if (configured.mode == SelectionMode.CLASS) loadKits() else emptyList()
+        return SelectionData(configured.mode, kits, configured)
     }
 
     internal fun spawnOnlyFallback(configured: EmbarkSettings): SelectionData =

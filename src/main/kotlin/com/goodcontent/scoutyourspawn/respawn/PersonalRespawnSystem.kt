@@ -3,6 +3,9 @@ package com.goodcontent.scoutyourspawn.respawn
 import com.goodcontent.scoutyourspawn.ClassSelectorMod
 import com.goodcontent.scoutyourspawn.ClassSelectorScope
 import com.goodcontent.scoutyourspawn.integration.OnboardingIntegration
+import com.goodcontent.scoutyourspawn.integration.DoorBridgeAvailability
+import com.goodcontent.scoutyourspawn.embark.SelectionMode
+import com.goodcontent.scoutyourspawn.network.SelectionNoticePacket.Status
 import com.goodcontent.scoutyourspawn.network.ClassSelectorNetwork
 import com.goodcontent.scoutyourspawn.network.RequestOpenMenuPacket
 import net.minecraftforge.network.PacketDistributor
@@ -13,12 +16,15 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.core.particles.ParticleTypes
 import net.minecraft.core.registries.Registries
+import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.Tag
 import net.minecraft.resources.ResourceKey
 import net.minecraft.resources.ResourceLocation
 import net.minecraft.server.level.ServerLevel
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.server.MinecraftServer
+import com.goodcontent.scoutyourspawn.network.SelectionNoticePacket
+import java.util.UUID
 import net.minecraft.world.level.GameType
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.entity.monster.Enemy
@@ -43,11 +49,21 @@ private const val RESPAWN_REPEL_RADIUS = 64.0
 private val RESPAWN_PROTECTION_DELAYS_TICKS = longArrayOf(1L, 3L, 7L)
 const val RESPAWN_PURGE_TAG = "scout_your_spawn:respawn_purge"
 private const val RESPAWN_PURGE_TAG_LEGACY = "scoutyourspawn:respawn_purge"
+internal fun isNearbySelectionCoordinate(requested: Int, current: Int): Boolean =
+    abs(requested.toLong() - current.toLong()) <= 1L
+
+internal fun adminReselectionRefusal(alive: Boolean, onboarded: Boolean, watching: Boolean): String? = when {
+    !alive || !onboarded -> "Player must be alive and have completed onboarding."
+    watching -> "Finish the current Death Watch before selecting another spawn."
+    else -> null
+}
+
 internal fun isInsideRespawnPurge(dx: Double, dy: Double, dz: Double): Boolean =
     dx * dx + dy * dy + dz * dz <= RESPAWN_REPEL_RADIUS * RESPAWN_REPEL_RADIUS
 
 data class PersonalRespawnPoint(val dim: String, val x: Int, val y: Int, val z: Int)
-data class PreparedRespawnPoint(val point: PersonalRespawnPoint, val sitePrepared: Boolean, val locationAdjusted: Boolean)
+data class PreparedRespawnPoint(val point: PersonalRespawnPoint, val sitePrepared: Boolean, val locationAdjusted: Boolean,
+                                val emptyFloor: Boolean = false)
 internal class RespawnSiteUnavailable(message: String) : IllegalStateException(message)
 
 object PersonalRespawnService {
@@ -112,6 +128,31 @@ object PersonalRespawnService {
             data.getInt(RESPAWN_Y_TAG), data.getInt(RESPAWN_Z_TAG))
     }
 
+    internal fun recoveryOrigin(player: ServerPlayer): PersonalRespawnPoint = recoveryOrigins(player).first()
+
+    private fun recoveryOrigins(player: ServerPlayer): List<PersonalRespawnPoint> {
+        val server = player.server
+        val site = OnboardingIntegration.getStartingSite(player)
+        val starting = site?.let {
+            val coords = it.substringAfter('@', "").split(',')
+            if (coords.size != 3) return@let null
+            val values = coords.map { value -> value.toIntOrNull() ?: return@let null }
+            PersonalRespawnPoint(it.substringBefore('@'), values[0], values[1], values[2])
+        }
+        val vanilla = player.respawnPosition?.let { PersonalRespawnPoint(player.respawnDimension.location().toString(), it.x, it.y, it.z) }
+        val homes = listOfNotNull(retainedMarker(player.persistentData), RecoveryCustody.previousSpawn(player), starting, vanilla)
+            .filter { point ->
+                val world = resolveLevel(server, point.dim) ?: return@filter false
+                val pos = BlockPos(point.x, point.y, point.z)
+                world.isInWorldBounds(pos) && world.worldBorder.isWithinBounds(pos)
+            }
+        val fallback = listOf(server.overworld(), player.serverLevel()).distinct().map { world ->
+            val spawn = clampFeetPos(world, world.sharedSpawnPos)
+            PersonalRespawnPoint(dimensionId(world), spawn.x, spawn.y, spawn.z)
+        }
+        return (homes + fallback).distinct()
+    }
+
     fun setRespawnPoint(player: ServerPlayer, point: PersonalRespawnPoint): PreparedRespawnPoint {
         val level = resolveLevel(player.server, point.dim) ?: error("Unknown respawn dimension")
         val resolved = resolveRespawnPoint(level, point) ?: error("No safe block below the requested respawn site")
@@ -124,24 +165,143 @@ object PersonalRespawnService {
      */
     fun validateOnboardingRespawnPoint(player: ServerPlayer, requestedPoint: PersonalRespawnPoint): PreparedRespawnPoint? {
         if (requestedPoint.dim != dimensionId(player.serverLevel())) return null
-        if (abs(requestedPoint.x.toLong() - player.blockX) > 1 || abs(requestedPoint.y.toLong() - player.blockY) > 1 ||
-            abs(requestedPoint.z.toLong() - player.blockZ) > 1) return null
+        if (!isNearbySelectionCoordinate(requestedPoint.x, player.blockX) ||
+            !isNearbySelectionCoordinate(requestedPoint.y, player.blockY) ||
+            !isNearbySelectionCoordinate(requestedPoint.z, player.blockZ)) return null
         if (player.camera !== player) return null
 
         val level = player.serverLevel()
         val resolved = resolveRespawnPoint(level, requestedPoint) ?: return null
-        if (!canPrepareRespawnSite(level, BlockPos(resolved.x, resolved.y, resolved.z))) return null
+        val feet = BlockPos(resolved.x, resolved.y, resolved.z)
+        if (!LandingSafety.markerFloor(level, feet.below()) || !canPrepareRespawnSite(level, feet) ||
+            !LandingSafety.clear(level, feet, player)) return null
         return PreparedRespawnPoint(resolved, sitePrepared = false, locationAdjusted = resolved != requestedPoint)
+    }
+
+    private const val SESSION = "scout_your_spawn:selection_session"
+    internal fun scoutSession(player: ServerPlayer) = player.persistentData.run {
+        if (hasUUID(SESSION)) getUUID(SESSION) else null
+    }
+    private const val LOCK = "scout_your_spawn:site_lock"
+    private const val ANCHOR = "scout_your_spawn:accepted_site"
+    private const val RELEASE = "scout_your_spawn:release_session"
+    private val searches = java.util.IdentityHashMap<ServerPlayer, LandingSearch>()
+    internal fun forgetSearch(player: ServerPlayer) { searches.remove(player) }
+    internal fun returning(player: ServerPlayer) = searches[player]?.returnTo != null
+
+    // Only the server's own sample can authorize a distant class/Embark site later.
+    internal fun lockSite(player: ServerPlayer, session: UUID) {
+        if (!player.isAlive || !player.isSpectator || scoutSession(player) != session ||
+            OnboardingIntegration.hasCompletedOnboarding(player) || !ClassSelectorScope.isActiveIn(player.server)) return
+        val world = player.serverLevel()
+        val pos = clampFeetPos(world, player.blockPosition())
+        player.persistentData.put(LOCK, pointTag(PersonalRespawnPoint(dimensionId(world), pos.x, pos.y, pos.z)))
+    }
+
+    internal fun acceptedSite(player: ServerPlayer) = readPoint(player.persistentData.getCompound(ANCHOR))
+    internal fun acceptedOptions(player: ServerPlayer) = player.persistentData.getCompound(ANCHOR).getCompound("options")
+    internal fun cancelSearch(player: ServerPlayer) {
+        forgetSearch(player)
+        player.persistentData.remove(ANCHOR)
+    }
+
+    internal class LandingSearch(private val player: ServerPlayer, private val sites: Sequence<PreparedRespawnPoint?>,
+                                 val returnTo: PersonalRespawnPoint? = null) {
+        private var cursor = sites.iterator()
+        val current get() = searches[player] === this
+        var pending = true
+            private set
+
+        fun restart() { pending = false }
+
+        fun nextSites(): Sequence<PreparedRespawnPoint> = sequence {
+            if (!pending) cursor = sites.iterator()
+            pending = true
+            var candidates = 0
+            // Count rejected probes too. A solid mountain must not consume a whole tick.
+            repeat(512) {
+                if (!cursor.hasNext()) {
+                    pending = false
+                    return@sequence
+                }
+                val site = cursor.next() ?: return@repeat
+                yield(site)
+                if (++candidates == 32) return@sequence
+            }
+        }
+    }
+
+    internal fun startSearch(player: ServerPlayer, hint: PersonalRespawnPoint, options: CompoundTag = CompoundTag()): LandingSearch {
+        player.setCamera(player)
+        val locked = if (options.getString("mode") in setOf(SelectionMode.CLASS.wireName, SelectionMode.EMBARK_POINTS.wireName))
+            readPoint(player.persistentData.getCompound(LOCK)) else null
+        // Packet coordinates are a hint, never authority to load a remote chunk.
+        val anchor = acceptedSite(player) ?: locked ?: run {
+            val world = player.serverLevel()
+            val close = hint.dim == dimensionId(world) && abs(hint.x.toLong() - player.blockX) <= 1 &&
+                abs(hint.y.toLong() - player.blockY) <= 1 && abs(hint.z.toLong() - player.blockZ) <= 1
+            val sample = if (close) BlockPos(hint.x, hint.y, hint.z) else player.blockPosition()
+            val pos = clampFeetPos(world, world.worldBorder.clampToBounds(sample.x.toDouble(), sample.y.toDouble(), sample.z.toDouble()))
+            PersonalRespawnPoint(dimensionId(world), pos.x, pos.y, pos.z)
+        }
+        player.persistentData.put(ANCHOR, pointTag(anchor).apply { put("options", options) })
+        return LandingSearch(player, landingSites(player, anchor, permanent = true)).also { searches[player] = it }
+    }
+
+    // Both actions use the same budgeted probes. Only settlement can replace an
+    // approved natural floor; returning home never selects a new permanent marker.
+    private fun landingSites(player: ServerPlayer, anchor: PersonalRespawnPoint, permanent: Boolean): Sequence<PreparedRespawnPoint?> = sequence {
+        val world = resolveLevel(player.server, anchor.dim) ?: return@sequence
+        val pos = BlockPos(anchor.x, anchor.y, anchor.z)
+        if (!loadDestination(world, pos)) return@sequence
+        val center = if (permanent) findFirstSolidFeetPos(world, pos) ?: pos else pos
+        fun candidate(feet: BlockPos, air: Boolean): PreparedRespawnPoint? {
+            if (!world.hasChunkAt(feet) && feet.closerThan(center, 5.0)) loadDestination(world, feet)
+            if (!canInspectSite(world, feet)) return null
+            if (air) {
+                if (!(-1..1).all { world.isEmptyBlock(feet.above(it)) }) return null
+            } else if (!hasStableBase(world, feet)) return null
+            if (permanent) {
+                if (!air && !LandingSafety.markerFloor(world, feet.below())) return null
+                if (!canPrepareRespawnSite(world, feet, air)) return null
+            } else if (!world.isEmptyBlock(feet) || !world.isEmptyBlock(feet.above()) || overlapsCache(world, feet)) return null
+            if (!LandingSafety.clear(world, feet, player)) return null
+            val point = PersonalRespawnPoint(anchor.dim, feet.x, feet.y, feet.z)
+            return PreparedRespawnPoint(point, false, point != anchor, emptyFloor = air)
+        }
+        for (feet in BlockPos.withinManhattan(center, 16, 5, 16)) yield(candidate(feet, false))
+        if (!permanent) {
+            for (y in center.y + 6 until world.maxBuildHeight - 1) yield(candidate(BlockPos(center.x, y, center.z), false))
+            if (!player.isSpectator) return@sequence
+        }
+        for (feet in BlockPos.withinManhattan(center, 16, 6, 16)) yield(candidate(feet, true))
+        for (y in center.y + 7 until world.maxBuildHeight - 1) {
+            for (feet in BlockPos.withinManhattan(BlockPos(center.x, y, center.z), 4, 0, 4)) yield(candidate(feet, true))
+        }
+    }
+
+    private fun pointTag(point: PersonalRespawnPoint) = net.minecraft.nbt.CompoundTag().apply {
+        putString(RESPAWN_DIM_TAG, point.dim); putInt(RESPAWN_X_TAG, point.x)
+        putInt(RESPAWN_Y_TAG, point.y); putInt(RESPAWN_Z_TAG, point.z)
+    }
+
+    private fun loadDestination(level: ServerLevel, feet: BlockPos): Boolean {
+        if (!level.isInWorldBounds(feet) || !level.worldBorder.isWithinBounds(feet)) return false
+        level.getChunkAt(feet)
+        return true
     }
 
     fun commitPreparedRespawnPoint(player: ServerPlayer, approved: PreparedRespawnPoint): PreparedRespawnPoint {
         val level = resolveLevel(player.server, approved.point.dim)
             ?: throw RespawnSiteUnavailable("Approved respawn dimension disappeared before commit")
         val feet = BlockPos(approved.point.x, approved.point.y, approved.point.z)
+        if (approved.emptyFloor && !level.isEmptyBlock(feet.below()))
+            throw RespawnSiteUnavailable("Emergency support is no longer empty")
         val old = retainedMarker(player.persistentData)?.takeUnless { it == approved.point }
         val retirements = old?.let { MarkerRetirements.get(player.server) }
-        val prepared = approved.copy(sitePrepared = prepareRespawnSite(level, feet))
+        val prepared = approved.copy(sitePrepared = prepareRespawnSite(level, feet, repairMissingMarker = approved.emptyFloor))
         saveRespawnPoint(player, prepared.point)
+        cancelSearch(player)
         player.persistentData.remove(PREVIOUS_POINT)
         if (old != null) requireNotNull(retirements).enqueue(old)
         return prepared
@@ -152,46 +312,91 @@ object PersonalRespawnService {
         player.persistentData.remove(RESPAWN_X_TAG)
         player.persistentData.remove(RESPAWN_Y_TAG)
         player.persistentData.remove(RESPAWN_Z_TAG)
-        clearVanillaRespawnPosition(player)
+        updateVanillaSpawn(player, null)
     }
 
     fun isReselectingSpawn(player: ServerPlayer): Boolean = player.persistentData.getBoolean(RESELECT_SPAWN_TAG)
 
-    fun enterSpectator(player: ServerPlayer): Boolean = player.isSpectator || player.setGameMode(GameType.SPECTATOR)
+    fun enterSpectator(player: ServerPlayer): Boolean = changeMode(player, GameType.SPECTATOR)
 
-    internal fun openScouting(player: ServerPlayer, arrival: Boolean) {
-        ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
-            RequestOpenMenuPacket(spawnOnly = isReselectingSpawn(player), arrival = arrival))
+    private fun changeMode(player: ServerPlayer, mode: GameType): Boolean {
+        if (player.gameMode.gameModeForPlayer != mode) {
+            try {
+                player.setGameMode(mode)
+            } catch (failure: Exception) {
+                com.mojang.logging.LogUtils.getLogger().warn("Game mode hook failed for {} entering {}", player.uuid, mode, failure)
+            }
+        }
+        return player.gameMode.gameModeForPlayer == mode
     }
 
-    fun beginSpawnReselection(player: ServerPlayer, previousSpawn: PersonalRespawnPoint? = null): Boolean {
+    internal fun openScouting(player: ServerPlayer, arrival: Boolean) {
+        if (!player.isAlive || !player.isSpectator || player.server.isHardcore || !ClassSelectorScope.isActiveIn(player.server)) return
+        cancelSearch(player)
+        player.persistentData.remove(RELEASE)
+        player.persistentData.remove(LOCK)
+        player.persistentData.putUUID(SESSION, UUID.randomUUID())
+        syncScouting(player, arrival)
+    }
+
+    internal fun syncScouting(player: ServerPlayer, arrival: Boolean = false) {
+        val session = scoutSession(player) ?: return
+        ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
+            RequestOpenMenuPacket(session, spawnOnly = isReselectingSpawn(player), arrival = arrival))
+    }
+
+    internal fun adminReselectionRefusal(player: ServerPlayer): String? = adminReselectionRefusal(
+        player.isAlive, OnboardingIntegration.hasCompletedOnboarding(player), RecoveryCustody.watching(player))
+
+    fun beginSpawnReselection(player: ServerPlayer, previousSpawn: PersonalRespawnPoint? = null,
+                              canCommit: () -> Boolean = { true }, beforeCommit: (atHome: Boolean) -> Unit = {}): Boolean {
+        if (!player.isAlive || player.server.isHardcore || !OnboardingIntegration.hasCompletedOnboarding(player) ||
+            !ClassSelectorScope.isActiveIn(player.server) || !canCommit()) return false
         // Death Scout uses the predeath personal spawn; admin reset keeps the original
         // shared-spawn entry. Resolve the destination before clearing the saved spawn.
         val destination = previousSpawn?.let { resolveLevel(player.server, it.dim) }
-        if (previousSpawn != null && destination == null) return false
+        // If a dimension disappeared, the shared spawn below is still a scouting origin.
         // Forge can veto a game-mode change. Keep the existing spawn intact in that case.
+        val wasSpectator = player.isSpectator
         if (!enterSpectator(player)) return false
         player.setCamera(player)
-        (getRespawnPoint(player) ?: previousSpawn)?.let { old ->
-            player.persistentData.put(PREVIOUS_POINT, net.minecraft.nbt.CompoundTag().apply {
-                putString(RESPAWN_DIM_TAG, old.dim); putInt(RESPAWN_X_TAG, old.x)
-                putInt(RESPAWN_Y_TAG, old.y); putInt(RESPAWN_Z_TAG, old.z)
-            })
+        // Commit the transition only after reaching the intended origin. Forge
+        // can cancel cross-dimension travel without throwing or returning a result.
+        val home = previousSpawn?.let { BlockPos(it.x, it.y, it.z) }
+        val atHome = if (destination != null && home != null && loadDestination(destination, home)) {
+            // Arrive clear of the cache *before* any debit. No unchecked move after custody.
+            val entry = if (RecoveryCustody.watching(player)) home.above() else home
+            val clear = spectatorEntry(destination, entry)
+            clear != null && moveTo(player, destination, clear)
+        } else false
+        if (!atHome) {
+            val arrived = listOf(player.server.overworld(), player.serverLevel()).distinct().any { world ->
+                val spawn = clampFeetPos(world, world.sharedSpawnPos.above())
+                loadDestination(world, spawn) && moveTo(player, world, spectatorEntry(world, spawn) ?: spawn)
+            }
+            if (!arrived) {
+                if (!wasSpectator) recoverInterruptedWatch(player)
+                return false
+            }
         }
+        if (player.server.playerList.getPlayer(player.uuid) !== player || !player.isAlive || !player.isSpectator || !canCommit()) {
+            if (!wasSpectator && player.server.playerList.getPlayer(player.uuid) === player) recoverInterruptedWatch(player)
+            return false
+        }
+        beforeCommit(atHome)
+        if ((RecoveryCustody.watching(player) || player.persistentData.contains(RecoveryCustody.REQUESTED)) && DoorBridgeAvailability.available())
+            DeathScoutIntegration.finishWatch(player)
+        retainedMarker(player.persistentData)?.let { player.persistentData.put(PREVIOUS_POINT, pointTag(it)) }
         clearRespawnPoint(player)
         player.persistentData.putBoolean(RESELECT_SPAWN_TAG, true)
-        if (previousSpawn != null && destination != null) {
-            val feet = BlockPos(previousSpawn.x, previousSpawn.y, previousSpawn.z)
-            val entry = if (destination.getBlockState(feet).`is`(RecoveryCache.BLOCK.get())) feet.above() else feet
-            player.teleportTo(destination, entry.x + 0.5, entry.y.toDouble(), entry.z + 0.5, player.yRot, player.xRot)
-        } else {
-            val overworld = player.server.overworld()
-            val spawn = overworld.sharedSpawnPos
-            player.teleportTo(overworld, spawn.x + 0.5, spawn.y + 1.0, spawn.z + 0.5, player.yRot, player.xRot)
-        }
         openScouting(player, arrival = true)
         return true
     }
+
+    private fun spectatorEntry(level: ServerLevel, origin: BlockPos): BlockPos? =
+        BlockPos.withinManhattan(origin, 4, 6, 4).firstOrNull {
+            canInspectSite(level, it) && level.isEmptyBlock(it) && level.isEmptyBlock(it.above())
+        }?.immutable()
 
     fun completeSpawnReselection(player: ServerPlayer, approved: PreparedRespawnPoint): PreparedRespawnPoint {
         if (!isReselectingSpawn(player)) throw RespawnSiteUnavailable("Player is not selecting a new spawn")
@@ -201,16 +406,80 @@ object PersonalRespawnService {
     }
 
     fun releasePlayerFromSpectator(player: ServerPlayer): Boolean {
-        if (!ClassSelectorScope.isActiveIn(player.server)) return false
-        if (!OnboardingIntegration.hasCompletedOnboarding(player)) return false
-        val point = getRespawnPoint(player) ?: return false
-        if (!player.isSpectator) return true
+        if (!ClassSelectorScope.isActiveIn(player.server) || !OnboardingIntegration.hasCompletedOnboarding(player) ||
+            player.server.isHardcore || player.server.playerList.getPlayer(player.uuid) !== player) return false
+        if (!RecoveryCustody.watching(player) && releaseId(player) == null) return false
+        if (!player.isSpectator) return player.gameMode.gameModeForPlayer == GameType.SURVIVAL
+        val point = searches[player]?.returnTo ?: recoveryOrigin(player)
 
         // Never release a free-flying player at the camera position if landing is blocked.
         player.setCamera(player)
-        if (!teleportPlayerToRespawnPoint(player.server, player, point)) return false
-        if (!player.setGameMode(GameType.SURVIVAL)) return false
-        scheduleRespawnProtection(player)
+        if (!teleportPlayerToRespawnPoint(player, point) || player.server.playerList.getPlayer(player.uuid) !== player ||
+            (!RecoveryCustody.watching(player) && releaseId(player) == null)) return false
+        if (!changeMode(player, GameType.SURVIVAL)) return false
+        player.fallDistance = 0f
+        player.deltaMovement = net.minecraft.world.phys.Vec3.ZERO
+        startRespawnEffects(player)
+        return true
+    }
+
+    // Only callers retiring an owned watch or rolling back our own spectator entry.
+    internal fun recoverInterruptedWatch(player: ServerPlayer) {
+        if (!retainInterruptedWatchRelease(player)) return
+        retryRelease(player)
+    }
+
+    /** Preserve an exit obligation before dropping invalid camera/episode metadata. */
+    internal fun retainInterruptedWatchRelease(player: ServerPlayer): Boolean {
+        if (!player.isAlive || !player.isSpectator || player.server.isHardcore || isReselectingSpawn(player) ||
+            !ClassSelectorScope.isActiveIn(player.server) || !OnboardingIntegration.hasCompletedOnboarding(player)) return false
+        if (releaseId(player) == null) player.persistentData.putUUID(RELEASE, UUID.randomUUID())
+        return true
+    }
+
+    internal fun releaseId(player: ServerPlayer): UUID? = player.persistentData.run {
+        if (hasUUID(RELEASE)) getUUID(RELEASE) else null
+    }
+
+    internal fun retryRelease(player: ServerPlayer, id: UUID? = null) {
+        val pending = releaseId(player) ?: return
+        if (id != null && id != pending) return
+        if (!player.isAlive || !player.isSpectator || RecoveryCustody.watching(player) || isReselectingSpawn(player)) {
+            forgetSearch(player)
+            player.persistentData.remove(RELEASE)
+            ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player },
+                SelectionNoticePacket("Selection closed.", Status.CLOSED, pending))
+            return
+        }
+        tryRelease(player, pending)
+    }
+
+    internal fun releaseAfterSelection(player: ServerPlayer, finalize: () -> Unit = {}): Boolean {
+        // Consume the session before invoking external callbacks. Retries only attempt the landing.
+        val id = scoutSession(player) ?: UUID.randomUUID()
+        player.persistentData.putUUID(RELEASE, id)
+        player.persistentData.remove(SESSION)
+        player.persistentData.remove(LOCK)
+        finalize()
+        return tryRelease(player, id)
+    }
+
+    internal fun syncRelease(player: ServerPlayer) {
+        val id = releaseId(player) ?: return
+        ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, SelectionNoticePacket(
+            "Waiting for survival mode; retrying automatically. The spawn key retries now.", Status.RELEASING, id))
+    }
+
+    private fun tryRelease(player: ServerPlayer, id: UUID): Boolean {
+        if (releaseId(player) != id) return false
+        val continuing = returning(player)
+        if (!releasePlayerFromSpectator(player)) {
+            if (!continuing || !returning(player)) syncRelease(player)
+            return false
+        }
+        player.persistentData.remove(RELEASE)
+        val message = getRespawnPoint(player)?.let { "Spawn set at ${it.x}, ${it.y}, ${it.z}." } ?: "Returned to survival."
+        ClassSelectorNetwork.CHANNEL.send(PacketDistributor.PLAYER.with { player }, SelectionNoticePacket(message, Status.CLOSED, id))
         return true
     }
 
@@ -218,11 +487,13 @@ object PersonalRespawnService {
         if (RecoveryCustody.watching(player)) return
         if (!ClassSelectorScope.isActiveIn(player.server) || !OnboardingIntegration.hasCompletedOnboarding(player)) return
         if (isReselectingSpawn(player)) {
-            if (enterSpectator(player)) openScouting(player, arrival = false)
+            SpawnSelection.resumeScouting(player)
             return
         }
         val point = getRespawnPoint(player) ?: return
-        if (teleportPlayerToRespawnPoint(player.server, player, point)) scheduleRespawnProtection(player)
+        if (teleportPlayerToRespawnPoint(player, point)) {
+            startRespawnEffects(player)
+        }
     }
 
     fun copyRespawnPoint(from: ServerPlayer, to: ServerPlayer) {
@@ -231,7 +502,7 @@ object PersonalRespawnService {
     }
 
     internal fun copyRespawnState(from: net.minecraft.nbt.CompoundTag, to: net.minecraft.nbt.CompoundTag) {
-        for (key in listOf(PREVIOUS_POINT, RESELECT_SPAWN_TAG, RESPAWN_DIM_TAG, RESPAWN_X_TAG, RESPAWN_Y_TAG, RESPAWN_Z_TAG)) {
+        for (key in listOf(PREVIOUS_POINT, RESELECT_SPAWN_TAG, ANCHOR, SESSION, LOCK, RELEASE, RESPAWN_DIM_TAG, RESPAWN_X_TAG, RESPAWN_Y_TAG, RESPAWN_Z_TAG)) {
             from.get(key)?.let { to.put(key, it.copy()) }
         }
     }
@@ -248,9 +519,19 @@ object PersonalRespawnService {
         player.persistentData.putInt(RESPAWN_Y_TAG, point.y)
         player.persistentData.putInt(RESPAWN_Z_TAG, point.z)
 
-        val location = ResourceLocation.tryParse(point.dim) ?: return
-        val levelKey = ResourceKey.create(Registries.DIMENSION, location)
-        player.setRespawnPosition(levelKey, BlockPos(point.x, point.y, point.z), player.yRot, true, false)
+        updateVanillaSpawn(player, point)
+    }
+
+    private fun updateVanillaSpawn(player: ServerPlayer, point: PersonalRespawnPoint?) {
+        // The personal marker is authoritative even when a third-party vanilla spawn hook fails.
+        val pos = point?.let { BlockPos(it.x, it.y, it.z) }
+        val key = point?.let { ResourceKey.create(Registries.DIMENSION, ResourceLocation.tryParse(it.dim) ?: return) }
+            ?: net.minecraft.world.level.Level.OVERWORLD
+        try {
+            player.setRespawnPosition(key, pos, player.yRot, point != null, false)
+        } catch (failure: Exception) {
+            com.mojang.logging.LogUtils.getLogger().warn("Cannot mirror personal spawn for {}", player.uuid, failure)
+        }
     }
 
     internal fun prepareRespawnPoint(server: MinecraftServer, requestedPoint: PersonalRespawnPoint): PreparedRespawnPoint {
@@ -286,33 +567,17 @@ object PersonalRespawnService {
         return level.isInWorldBounds(basePos) && level.getBlockState(basePos).isFaceSturdy(level, basePos, Direction.UP)
     }
 
-    private fun findFirstSolidFeetPos(level: ServerLevel, origin: BlockPos): BlockPos? {
-        for (baseY in origin.y.coerceAtMost(level.maxBuildHeight - 3) downTo level.minBuildHeight) {
-            val feet = BlockPos(origin.x, baseY + 1, origin.z)
-            if (hasStableBase(level, feet)) return feet
-        }
-        return null
-    }
+    private fun findFirstSolidFeetPos(level: ServerLevel, origin: BlockPos): BlockPos? =
+        LandingSafety.firstSturdyBase(origin, level.minBuildHeight, level.maxBuildHeight) { base ->
+            level.isInWorldBounds(base) && level.getBlockState(base).isFaceSturdy(level, base, Direction.UP)
+        }?.above()
 
-    private fun overlapsCache(level: ServerLevel, feet: BlockPos): Boolean =
-        (-1..1).any { level.getBlockState(feet.above(it)).`is`(RecoveryCache.BLOCK.get()) }
+    private fun overlapsCache(level: ServerLevel, feet: BlockPos): Boolean = LandingSafety.overlapsCache(level, feet)
 
-    private fun canInspectSite(level: ServerLevel, feet: BlockPos): Boolean =
-        level.isInWorldBounds(feet.below()) && level.isInWorldBounds(feet.above()) &&
-            level.worldBorder.isWithinBounds(feet) && level.hasChunkAt(feet)
+    private fun canInspectSite(level: ServerLevel, feet: BlockPos): Boolean = LandingSafety.canInspect(level, feet)
 
-    private fun canPrepareRespawnSite(level: ServerLevel, feet: BlockPos, repairMissingMarker: Boolean = false): Boolean {
-        if (!canInspectSite(level, feet) || overlapsCache(level, feet)) return false
-        val floorPos = feet.below()
-        val floor = level.getBlockState(floorPos)
-        if (!hasStableBase(level, feet) && !(repairMissingMarker && floor.isAir)) return false
-        if (floor.hasBlockEntity() || !floor.fluidState.isEmpty ||
-            (!floor.`is`(RespawnMarker.BLOCK.get()) && floor.getDestroySpeed(level, floorPos) < 0f)) return false
-        return listOf(feet, feet.above()).all {
-            val state = level.getBlockState(it)
-            !state.hasBlockEntity() && state.fluidState.isEmpty && state.canBeReplaced()
-        }
-    }
+    private fun canPrepareRespawnSite(level: ServerLevel, feet: BlockPos, repairMissingMarker: Boolean = false): Boolean =
+        LandingSafety.canPrepareMarker(level, feet, repairMissingMarker)
 
     private fun prepareRespawnSite(level: ServerLevel, feetPos: BlockPos, repairMissingMarker: Boolean = false): Boolean {
         if (!canPrepareRespawnSite(level, feetPos, repairMissingMarker))
@@ -349,52 +614,100 @@ object PersonalRespawnService {
         return applied.isNotEmpty()
     }
 
-    private fun clearVanillaRespawnPosition(player: ServerPlayer) {
-        player.setRespawnPosition(null, null, 0f, false, false)
+    private fun returnSites(player: ServerPlayer, point: PersonalRespawnPoint): Sequence<PreparedRespawnPoint?> = sequence {
+        val origins = if (player.isSpectator) recoveryOrigins(player) else listOf(point)
+        val assigned = getRespawnPoint(player)
+        for (origin in origins) {
+            val world = resolveLevel(player.server, origin.dim) ?: continue
+            val feet = BlockPos(origin.x, origin.y, origin.z)
+            if (!loadDestination(world, feet)) continue
+            val home = if (origin == assigned) preferredHome(world, feet) else null
+            if (home != null && LandingSafety.clear(world, home, player)) {
+                yield(PreparedRespawnPoint(origin.copy(y = home.y), false, home != feet))
+                continue
+            }
+            for (site in landingSites(player, origin, permanent = false)) {
+                yield(site)
+                if (site != null) break // A vetoed trip should try the next origin, not every block.
+            }
+        }
     }
 
-    private fun teleportPlayerToRespawnPoint(server: MinecraftServer, player: ServerPlayer, point: PersonalRespawnPoint): Boolean {
-        val level = resolveLevel(server, point.dim) ?: return false
-        val feetPos = BlockPos(point.x, point.y, point.z)
-        if (!canInspectSite(level, feetPos)) return false
+    private fun teleportPlayerToRespawnPoint(player: ServerPlayer, point: PersonalRespawnPoint): Boolean {
+        // Ordinary native respawns are synchronous. Spectators can safely continue on the next tick.
+        val search = if (!player.isSpectator) null else searches[player]?.takeIf { it.returnTo == point }
+            ?: LandingSearch(player, returnSites(player, point), point).also { searches[player] = it }
+        val sites = search?.nextSites() ?: returnSites(player, point).filterNotNull()
+        for (site in sites) {
+            val world = resolveLevel(player.server, site.point.dim) ?: continue
+            val feet = BlockPos(site.point.x, site.point.y, site.point.z)
+            if (!moveTo(player, world, feet)) continue
+            // Recheck after teleport hooks. A cancelled trip must not change terrain.
+            if (!LandingSafety.clear(world, feet, player)) continue
+            if (site.point == getRespawnPoint(player) && preferredHome(world, feet) == feet) {
+                try {
+                    prepareRespawnSite(world, feet, repairMissingMarker = true)
+                } catch (failure: IllegalStateException) {
+                    com.mojang.logging.LogUtils.getLogger().warn("Cannot repair personal respawn at {}", feet, failure)
+                }
+            } else if (site.emptyFloor && world.isEmptyBlock(feet.below())) {
+                world.setBlockAndUpdate(feet.below(), Blocks.STONE.defaultBlockState())
+            }
+            if (!hasStableBase(world, feet) || !LandingSafety.clear(world, feet, player)) continue
+            forgetSearch(player)
+            return true
+        }
+        if (search?.pending == false) forgetSearch(player)
+        return false
+    }
+
+    private fun moveTo(player: ServerPlayer, level: ServerLevel, landing: BlockPos): Boolean {
+        val at = net.minecraft.world.phys.Vec3.atBottomCenterOf(landing)
+        if (player.serverLevel() === level && player.position().distanceToSqr(at) <= 0.001) return true
+        try {
+            player.teleportTo(level, at.x, at.y, at.z, player.yRot, player.xRot)
+        } catch (failure: Exception) {
+            com.mojang.logging.LogUtils.getLogger().warn("Travel hook failed for {} heading to {}", player.uuid, landing, failure)
+        }
+        return player.serverLevel() === level && player.position().distanceToSqr(at) <= 0.001
+    }
+
+    private val effectTokens = java.util.WeakHashMap<ServerPlayer, Any>()
+
+    internal fun invalidateRespawnEffects(player: ServerPlayer) { effectTokens.remove(player) }
+
+    private fun startRespawnEffects(player: ServerPlayer) {
+        val level = player.serverLevel()
+        val actual = PersonalRespawnPoint(dimensionId(level), player.blockX, player.blockY, player.blockZ)
+        val token = Any()
+        effectTokens[player] = token
+        fun current(server: MinecraftServer): Boolean = effectTokens[player] === token && server.playerList.getPlayer(player.uuid) === player &&
+            player.serverLevel() === level && player.isAlive && !player.isSpectator && !RecoveryCustody.watching(player)
+        fun schedule(delay: Long, task: (MinecraftServer) -> Unit) = RespawnTaskScheduler.schedule(player.server, delay) { server ->
+            if (current(server)) task(server)
+        }
+        schedule(1) { server ->
+            playRespawnSoundForPlayer(server, player, actual, ::schedule)
+            spawnRespawnParticlesForPlayer(server, player, actual, ::schedule)
+        }
+        RESPAWN_PROTECTION_DELAYS_TICKS.forEach { delay -> schedule(delay) { applyRespawnProtection(player) } }
+    }
+
+    private fun preferredHome(level: ServerLevel, feetPos: BlockPos): BlockPos? {
+        if (!canInspectSite(level, feetPos)) return null
         val base = level.getBlockState(feetPos.below())
         val marker = base.`is`(RespawnMarker.BLOCK.get())
-        val landing = if (overlapsCache(level, feetPos)) {
-            // A failed Scout or another owner of this marker can still respawn here.
-            // Keep vanilla's landing if there isn't room to stand on the cache.
+        return if (overlapsCache(level, feetPos)) {
+            // Stand above a cache only if there is full headroom; otherwise search nearby.
             if (!marker || !level.getBlockState(feetPos).`is`(RecoveryCache.BLOCK.get()) ||
                 !level.isInWorldBounds(feetPos.above(2)) || !level.getBlockState(feetPos.above()).isAir ||
-                !level.getBlockState(feetPos.above(2)).isAir) return false
+                !level.getBlockState(feetPos.above(2)).isAir) return null
             feetPos.above()
         } else {
             // Preserve the approved legacy/missing-marker repair without treating a later
             // container, valuable block or solid obstruction as disposable terrain.
             val repairable = marker || base.isAir || base.`is`(Blocks.CRYING_OBSIDIAN) || base.`is`(Blocks.STONE)
-            if (!repairable || !canPrepareRespawnSite(level, feetPos, repairMissingMarker = true)) return false
-            try {
-                prepareRespawnSite(level, feetPos, repairMissingMarker = true)
-            } catch (failure: IllegalStateException) {
-                com.mojang.logging.LogUtils.getLogger().warn("Cannot prepare personal respawn at {}", feetPos, failure)
-                return false
-            }
-            feetPos
-        }
-        player.teleportTo(level, landing.x + 0.5, landing.y.toDouble(), landing.z + 0.5, player.yRot, player.xRot)
-        if (player.serverLevel() !== level || player.distanceToSqr(landing.x + 0.5, landing.y.toDouble(), landing.z + 0.5) > 0.001) return false
-        RespawnTaskScheduler.schedule(server, 1) {
-            playRespawnSoundForPlayer(server, player, point)
-            spawnRespawnParticlesForPlayer(server, player, point)
-        }
-        return true
-    }
-
-    private fun scheduleRespawnProtection(player: ServerPlayer) {
-        val level = player.serverLevel()
-        RESPAWN_PROTECTION_DELAYS_TICKS.forEach { delay ->
-            RespawnTaskScheduler.schedule(player.server, delay) { scheduledServer ->
-                if (scheduledServer.playerList.getPlayer(player.uuid) === player && player.serverLevel() === level &&
-                    player.isAlive && !player.isSpectator && !RecoveryCustody.watching(player)) applyRespawnProtection(player)
-            }
+            feetPos.takeIf { repairable && canPrepareRespawnSite(level, it, repairMissingMarker = true) }
         }
     }
 
@@ -414,7 +727,8 @@ object PersonalRespawnService {
         }
     }
 
-    private fun playRespawnSoundForPlayer(server: MinecraftServer, player: ServerPlayer, point: PersonalRespawnPoint) {
+    private fun playRespawnSoundForPlayer(server: MinecraftServer, player: ServerPlayer, point: PersonalRespawnPoint,
+                                          schedule: (Long, (MinecraftServer) -> Unit) -> Unit) {
         val x = point.x + 0.5
         val y = point.y + 1.0
         val z = point.z + 0.5
@@ -428,18 +742,18 @@ object PersonalRespawnService {
         // Server scheduling has one-tick (~50 ms) resolution; keep the first sound immediate.
         sounds.forEachIndexed { index, command ->
             if (index == 0) runSilentServerCommand(server, command)
-            else RespawnTaskScheduler.schedule(server, index.toLong()) { scheduledServer ->
+            else schedule(index.toLong()) { scheduledServer ->
                 runSilentServerCommand(scheduledServer, command)
             }
         }
     }
 
-    private fun spawnRespawnParticlesForPlayer(server: MinecraftServer, player: ServerPlayer, point: PersonalRespawnPoint) {
+    private fun spawnRespawnParticlesForPlayer(server: MinecraftServer, player: ServerPlayer, point: PersonalRespawnPoint,
+                                               schedule: (Long, (MinecraftServer) -> Unit) -> Unit) {
         val pulses = (FX_DURATION_TICKS / FX_PULSE_EVERY_TICKS).coerceAtLeast(1)
-        repeat(pulses.toInt()) { pulseIndex ->
-            RespawnTaskScheduler.schedule(server, pulseIndex * FX_PULSE_EVERY_TICKS) {
-                emitRespawnParticlesOnce(server, player, point)
-            }
+        emitRespawnParticlesOnce(server, player, point)
+        for (index in 1 until pulses) schedule(index * FX_PULSE_EVERY_TICKS) { scheduledServer ->
+            emitRespawnParticlesOnce(scheduledServer, player, point)
         }
     }
 

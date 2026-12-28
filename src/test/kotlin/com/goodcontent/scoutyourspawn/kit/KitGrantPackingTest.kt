@@ -4,6 +4,7 @@ import net.minecraft.SharedConstants
 import net.minecraft.server.Bootstrap
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
+import net.minecraftforge.items.ItemStackHandler
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -32,6 +33,24 @@ class KitGrantPackingTest {
         assertEquals("same", slots[2].tag?.getString("fixture"))
         assertTrue(ItemStack.matches(different, slots[1]))
         assertEquals(3, input.count)
+    }
+
+    @Test fun `throwing equipment insertion consumes fallback only after a write or uncertain read`() {
+        for (written in listOf(false, true)) for (readable in listOf(false, true)) {
+            val handler = object : ItemStackHandler(1) {
+                override fun insertItem(slot: Int, stack: ItemStack, simulate: Boolean): ItemStack {
+                    if (written) setStackInSlot(slot, stack)
+                    error("equipment write failed")
+                }
+                override fun getStackInSlot(slot: Int): ItemStack {
+                    check(readable)
+                    return super.getStackInSlot(slot)
+                }
+            }
+            val consumed = KitApplicator.consumesReservation(handler, 0, ItemStack(Items.DIAMOND))
+            assertEquals(written || !readable, consumed)
+            if (readable) assertEquals(1, handler.getStackInSlot(0).count + if (consumed) 0 else 1)
+        }
     }
 
     @Test fun `full proposed inventory rejects grant without replacing any stack`() {

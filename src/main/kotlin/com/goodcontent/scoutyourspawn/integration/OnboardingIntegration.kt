@@ -51,7 +51,7 @@ object OnboardingIntegration {
         val previous = getStartingSite(player)
         player.persistentData.putString(STARTING_SITE_TAG, spawnId)
         if (previous != spawnId) {
-            MinecraftForge.EVENT_BUS.post(PlayerStartingSpawnSelectedEvent(player, spawnId))
+            publish(PlayerStartingSpawnSelectedEvent(player, spawnId))
         }
     }
 

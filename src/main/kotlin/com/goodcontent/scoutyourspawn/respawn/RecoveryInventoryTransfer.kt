@@ -10,7 +10,11 @@ internal data class RecoverySource(
     val clear: () -> Unit
 )
 
-internal data class RecoveryCredits(val stacks: List<ItemStack>, val complete: Boolean, val failure: Exception? = null)
+internal enum class TransferOutcome { UNCHANGED, TRANSFERRED, PARTIAL, UNRESOLVED }
+
+internal data class RecoveryCredits(val stacks: List<ItemStack>, val outcome: TransferOutcome, val failure: Exception? = null) {
+    val complete get() = outcome == TransferOutcome.TRANSFERRED
+}
 
 /** Debit source slots, then reconcile a detached proposal against the current handler layout. */
 internal fun reconcileRecoveryTransfer(
@@ -21,6 +25,19 @@ internal fun reconcileRecoveryTransfer(
     val sourceIndices = before.indices.filter { !before[it].stack.isEmpty }
     val sources = sourceIndices.map(before::get)
     val attempted = BooleanArray(sources.size)
+    fun sameLayout(observed: List<RecoverySource>) = observed.size == before.size && before.indices.all { index ->
+        before[index].label == observed[index].label && before[index].owner === observed[index].owner
+    }
+    // Block installation can run arbitrary provider callbacks. Don't start a
+    // destructive transfer if the entire original layout cannot still be read.
+    try {
+        val current = reread()
+        check(sameLayout(current) && before.indices.all { ItemStack.matches(before[it].stack, current[it].stack) }) {
+            "Recovery inventory changed before debit"
+        }
+    } catch (failure: Exception) {
+        return RecoveryCredits(emptyList(), TransferOutcome.UNCHANGED, failure)
+    }
     var complete = true
     var debitFailure: Exception? = null
     for ((index, source) in sources.withIndex()) {
@@ -38,13 +55,11 @@ internal fun reconcileRecoveryTransfer(
         }
     }
 
+    if (attempted.none { it }) return RecoveryCredits(emptyList(), TransferOutcome.UNCHANGED, debitFailure)
     try {
-        val after = reread()
-        check(after.size == before.size && before.indices.all { index ->
-            val original = before[index]
-            val observed = after[index]
-            original.label == observed.label && original.owner === observed.owner
-        }) { "Recovery inventory handler or slot layout changed during debit" }
+        // Retry only a transient read failure, never a debit or an observed layout change.
+        val after = try { reread() } catch (_: Exception) { reread() }
+        check(sameLayout(after)) { "Recovery inventory handler or slot layout changed during debit" }
         if (before.indices.any { before[it].stack.isEmpty && !after[it].stack.isEmpty }) complete = false
         val credits = MutableList(sources.size) { ItemStack.EMPTY }
         val grouped = BooleanArray(sources.size)
@@ -71,9 +86,14 @@ internal fun reconcileRecoveryTransfer(
                 if (confirmed != originalMember.count) complete = false
             }
         }
-        return RecoveryCredits(credits, complete, debitFailure)
+        val outcome = when {
+            complete -> TransferOutcome.TRANSFERRED
+            credits.any { !it.isEmpty } -> TransferOutcome.PARTIAL
+            else -> TransferOutcome.UNRESOLVED
+        }
+        return RecoveryCredits(credits, outcome, debitFailure)
     } catch (failure: Exception) {
         // No intermediate credit escapes even if a provider throws after we found a deficit.
-        return RecoveryCredits(emptyList(), false, failure)
+        return RecoveryCredits(emptyList(), TransferOutcome.UNRESOLVED, failure)
     }
 }

@@ -7,6 +7,7 @@ import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraftforge.fml.ModList
+import net.minecraftforge.items.IItemHandler
 import net.minecraftforge.registries.ForgeRegistries
 import top.theillusivec4.curios.api.CuriosApi
 
@@ -14,8 +15,8 @@ object KitApplicator {
     const val SELECTED_CLASS_TAG: String = "scout_your_spawn:selected_class"
 
     internal data class Grant(val stack: ItemStack, val target: KitSlotTarget)
-    internal data class PreparedKit(val grants: List<Grant>, val replaceVanillaInventory: Boolean)
-    private data class Slots(val items: MutableList<ItemStack>, val armor: MutableList<ItemStack>, val offhand: MutableList<ItemStack>)
+    internal data class PreparedKit(val grants: List<Grant>, val replacement: Slots?)
+    internal data class Slots(val items: MutableList<ItemStack>, val armor: MutableList<ItemStack>, val offhand: MutableList<ItemStack>)
 
     fun apply(player: ServerPlayer, kit: ClassKit) = applyItems(player, kit.items, kit.id)
 
@@ -52,23 +53,22 @@ object KitApplicator {
             require(item != null && item != Items.AIR) { "Create Schematicannon is not registered" }
             grants += Grant(ItemStack(item), KitSlotTarget.Inventory)
         }
-        val prepared = PreparedKit(grants, replaceVanillaInventory)
-        // Reserve ordinary inventory space even if Curios is present: validation or an
-        // occupied external slot may send any Curio to the ordinary inventory fallback.
-        planVanilla(player, prepared, emptySet())
-        return prepared
+        // Reserve all grants before touching Curios. Replacement plans contain only new
+        // items, so they remain valid while terrain is being searched.
+        val slots = planVanilla(player, grants, replaceVanillaInventory)
+        return PreparedKit(grants, slots.takeIf { replaceVanillaInventory })
     }
 
     internal fun applyPrepared(player: ServerPlayer, prepared: PreparedKit, selectionId: String?) {
-        val fallback = planVanilla(player, prepared, emptySet())
-        val equipped = mutableSetOf<Int>()
+        if (prepared.replacement == null && prepared.grants.isEmpty()) return
+        val slots = prepared.replacement ?: planVanilla(player, prepared.grants, false)
         if (ModList.get().isLoaded("curios")) {
-            for ((index, grant) in prepared.grants.withIndex()) {
+            for (grant in prepared.grants) {
                 val target = grant.target as? KitSlotTarget.Curio ?: continue
-                if (equipCurio(player, grant.stack, target.identifier)) equipped += index
+                val reserved = slots.items.firstOrNull { !it.isEmpty && ItemStack.isSameItemSameTags(it, grant.stack) } ?: continue
+                if (equipCurio(player, grant.stack, target.identifier)) reserved.shrink(1)
             }
         }
-        val slots = if (equipped.isEmpty()) fallback else planVanilla(player, prepared, equipped)
         val inventory = player.inventory
         slots.items.forEachIndexed { index, stack -> inventory.items[index] = stack }
         slots.armor.forEachIndexed { index, stack -> inventory.armor[index] = stack }
@@ -77,14 +77,14 @@ object KitApplicator {
         if (selectionId != null) player.persistentData.putString(SELECTED_CLASS_TAG, selectionId)
     }
 
-    private fun planVanilla(player: ServerPlayer, prepared: PreparedKit, equipped: Set<Int>): Slots {
+    private fun planVanilla(player: ServerPlayer, grants: List<Grant>, replace: Boolean): Slots {
         val inventory = player.inventory
         fun base(current: List<ItemStack>) = MutableList(current.size) { index ->
-            if (prepared.replaceVanillaInventory) ItemStack.EMPTY else current[index].copy()
+            if (replace) ItemStack.EMPTY else current[index].copy()
         }
         val slots = Slots(base(inventory.items), base(inventory.armor), base(inventory.offhand))
         val pending = mutableListOf<ItemStack>()
-        for ((index, grant) in prepared.grants.withIndex()) {
+        for (grant in grants) {
             val stack = grant.stack.copy()
             when (val target = grant.target) {
                 is KitSlotTarget.Hotbar -> {
@@ -95,10 +95,6 @@ object KitApplicator {
                 }
                 is KitSlotTarget.Armor -> placeOrPack(slots.armor, target.slot.index, stack, pending)
                 KitSlotTarget.Offhand -> placeOrPack(slots.offhand, EquipmentSlot.OFFHAND.index, stack, pending)
-                is KitSlotTarget.Curio -> {
-                    if (index in equipped) stack.shrink(1)
-                    if (!stack.isEmpty) pending += stack
-                }
                 else -> pending += stack
             }
         }
@@ -135,13 +131,27 @@ object KitApplicator {
     }
 
     private fun equipCurio(player: ServerPlayer, stack: ItemStack, identifier: String): Boolean {
-        val handler = CuriosApi.getCuriosInventory(player).resolve().orElse(null)
-            ?.getStacksHandler(identifier)?.orElse(null)?.stacks ?: return false
-        for (slot in 0 until handler.slots) {
-            if (!handler.getStackInSlot(slot).isEmpty) continue
-            val single = stack.copyWithCount(1)
-            if (handler.insertItem(slot, single.copy(), true).isEmpty && handler.insertItem(slot, single, false).isEmpty) return true
+        try {
+            val handler = CuriosApi.getCuriosInventory(player).resolve().orElse(null)
+                ?.getStacksHandler(identifier)?.orElse(null)?.stacks ?: return false
+            for (slot in 0 until handler.slots) {
+                if (!handler.getStackInSlot(slot).isEmpty) continue
+                val single = stack.copyWithCount(1)
+                if (!handler.insertItem(slot, single.copy(), true).isEmpty) continue
+                return consumesReservation(handler, slot, single)
+            }
+        } catch (failure: Exception) {
+            com.mojang.logging.LogUtils.getLogger().warn("Curio unavailable for {} in {}; using inventory", player.uuid, identifier, failure)
         }
         return false
+    }
+
+    /** Only a verified empty slot permits fallback after a throwing write. */
+    internal fun consumesReservation(handler: IItemHandler, slot: Int, item: ItemStack): Boolean = try {
+        handler.insertItem(slot, item, false).isEmpty
+    } catch (failure: Exception) {
+        val occupied = runCatching { !handler.getStackInSlot(slot).isEmpty }.getOrDefault(true)
+        com.mojang.logging.LogUtils.getLogger().warn("Curio write failed in slot {}; keeping inventory fallback={}", slot, !occupied, failure)
+        occupied
     }
 }

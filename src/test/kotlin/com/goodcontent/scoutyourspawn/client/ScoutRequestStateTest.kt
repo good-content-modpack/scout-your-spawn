@@ -113,6 +113,36 @@ class ScoutRequestStateTest {
     }
 
     @Test
+    fun `local watch timeout suppresses repeated offers but preserves explicit retry`() {
+        val state = ScoutRequestState { 0L }
+        state.receive(offer)
+        state.begin()
+        assertEquals(offer.episode, state.markWatchTimedOut())
+        repeat(3) { state.receive(offer); assertFalse(state.canWatch()) }
+        assertTrue(acceptsWatchEpisode(state.status?.episode, offer.episode))
+        assertFalse(acceptsWatchEpisode(state.status?.episode, UUID.randomUUID()))
+        assertTrue(acceptsWatchEpisode(null, offer.episode)) // saved reconnect without local offer
+        assertEquals(offer.episode, state.begin())
+    }
+
+    @Test fun `unanswered relocation schedules only a bounded authoritative status query`() {
+        var now = 0L
+        val wait = WatchChoiceWait { now }
+        wait.sent(offer.episode)
+        wait.accept(UUID.randomUUID())
+        now = 4_999_999_999L
+        assertTrue(wait.waiting())
+        assertNull(wait.expired())
+        now++
+        assertEquals(offer.episode, wait.expired())
+        assertFalse(wait.waiting())
+        assertNull(wait.expired())
+        wait.sent(offer.episode)
+        wait.accept(offer.episode)
+        assertFalse(wait.waiting())
+    }
+
+    @Test
     fun `only the matching death can release pending and a terminal refusal cannot be retried`() {
         val state = ScoutRequestState()
         state.receive(offer)

@@ -11,6 +11,7 @@ import net.minecraft.nbt.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class MarkerRetirementsTest {
@@ -51,8 +52,25 @@ class MarkerRetirementsTest {
         }) }
         Files.writeString(dir.resolve("backup.dat"), "not player NBT")
         NbtIo.writeCompressed(player, dir.resolve("$owner.dat").toFile())
-        assertEquals(setOf(point), MarkerRetirements.retainedOfflineMarkers(dir, emptySet()))
-        assertEquals(emptySet(), MarkerRetirements.retainedOfflineMarkers(dir, setOf(owner)))
+        OfflineMarkerScan(dir, emptySet()).use { scan ->
+            assertFalse(scan.advance(1))
+            assertFailsWith<IllegalStateException> { scan.protected }
+            assertTrue(scan.advance(1))
+            assertEquals(setOf(point), scan.protected)
+        }
+        OfflineMarkerScan(dir, setOf(owner)).use { scan ->
+            assertTrue(scan.advance(2))
+            assertEquals(emptySet(), scan.protected)
+        }
+    }
+
+    @Test fun `invalid offline data never publishes a partial ownership result`(@TempDir dir: Path) {
+        val player = CompoundTag().apply { putString("ForgeData", "not a compound") }
+        NbtIo.writeCompressed(player, dir.resolve("${UUID.randomUUID()}.dat").toFile())
+        OfflineMarkerScan(dir, emptySet()).use { scan ->
+            assertFailsWith<IllegalStateException> { scan.advance(1) }
+            assertFailsWith<IllegalStateException> { scan.protected }
+        }
     }
 
     @Test fun `offline assignments and uncommitted reselections retain the old marker`() {

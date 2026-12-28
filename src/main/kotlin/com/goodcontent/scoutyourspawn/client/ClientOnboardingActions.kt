@@ -5,14 +5,15 @@ import com.goodcontent.scoutyourspawn.embark.EmbarkPurchaseService
 import com.goodcontent.scoutyourspawn.embark.SelectionMode
 import com.goodcontent.scoutyourspawn.network.ClassSelectorNetwork
 import com.goodcontent.scoutyourspawn.network.FinalizeSelectionPacket
+import com.goodcontent.scoutyourspawn.network.ScoutRequestPacket
+import com.goodcontent.scoutyourspawn.respawn.SpawnSelection
 import net.minecraft.client.Minecraft
-import kotlin.math.abs
 
 object ClientOnboardingActions {
     fun lockCurrentRespawn(mc: Minecraft): Boolean {
-        val player = mc.player ?: return false
-        val dim = player.level().dimension().location().toString()
-        ClassSelectionState.lockedRespawn = PendingRespawnSelection(dim, player.blockX, player.blockY, player.blockZ)
+        val id = session ?: return false
+        ClassSelectionState.lockedRespawn = currentSite(mc) ?: return false
+        ClassSelectorNetwork.CHANNEL.sendToServer(ScoutRequestPacket(id, ScoutRequestPacket.Action.LOCK))
         return true
     }
 
@@ -20,37 +21,42 @@ object ClientOnboardingActions {
         ClassSelectionState.lockedRespawn = null
     }
 
+    internal var session: java.util.UUID? = null
+    internal var release: java.util.UUID? = null
+
+    internal fun reset() {
+        session = null
+        release = null
+    }
+
+    internal fun retryRelease(): Boolean {
+        val id = release ?: return false
+        ClassSelectorNetwork.CHANNEL.sendToServer(ScoutRequestPacket(id, ScoutRequestPacket.Action.RELEASE))
+        return true
+    }
+
     fun submitSpawnOnly(mc: Minecraft): Boolean {
         if (!canSubmit(SelectionMode.NONE)) return false
-        val player = mc.player ?: return false
-        val dimension = player.level().dimension().location().toString()
-        if (!validateDimensionLength(dimension)) return false
+        return submit(currentSite(mc) ?: return false)
+    }
+
+    private fun submit(site: PendingRespawnSelection, classId: String = "", purchases: List<EmbarkPurchase> = emptyList()): Boolean {
+        val choice = SpawnSelection(session ?: return false, site, ClassSelectionState.selectionMode.wireName, classId, purchases)
+        ClientForgeEvents.onSelectionSubmitted()
         markSelectionSubmitted()
-        ClassSelectorNetwork.CHANNEL.sendToServer(
-            FinalizeSelectionPacket.spawnOnly(
-                dimension,
-                player.blockX,
-                player.blockY,
-                player.blockZ
-            )
-        )
+        ClassSelectorNetwork.CHANNEL.sendToServer(FinalizeSelectionPacket(choice))
         return true
     }
 
     fun submitClassSelection(classId: String): Boolean {
         if (!canSubmit(SelectionMode.CLASS)) return false
-        if (classId.isBlank() || classId.length > EmbarkPurchaseService.MAX_SELECTION_ID_LENGTH ||
-            ClassSelectionState.kits.none { it.id == classId }) {
-            ClassSelectionState.lockedClassId = null
+        if (classId != ClassSelectionState.lockedClassId || !ClassSelectionState.isAvailableClass(classId)) {
+            if (classId == ClassSelectionState.lockedClassId) ClassSelectionState.lockedClassId = null
             ClassSelectionState.showNotice("That class is no longer available. Choose a class again.")
             return false
         }
         val respawn = currentLock() ?: return false
-        markSelectionSubmitted()
-        ClassSelectorNetwork.CHANNEL.sendToServer(
-            FinalizeSelectionPacket.classSelection(classId, respawn.dim, respawn.x, respawn.y, respawn.z)
-        )
-        return true
+        return submit(respawn, classId)
     }
 
     fun submitEmbarkSelection(purchases: List<EmbarkPurchase>): Boolean {
@@ -62,14 +68,10 @@ object ClientOnboardingActions {
             return false
         }
         val respawn = currentLock() ?: return false
-        markSelectionSubmitted()
-        ClassSelectorNetwork.CHANNEL.sendToServer(
-            FinalizeSelectionPacket.embarkSelection(purchases, respawn.dim, respawn.x, respawn.y, respawn.z)
-        )
-        return true
+        return submit(respawn, EmbarkPurchaseService.SELECTION_ID, purchases)
     }
 
-    private fun canSubmit(mode: SelectionMode): Boolean = ClassSelectionState.activeInCurrentWorld &&
+    private fun canSubmit(mode: SelectionMode): Boolean = session != null && ClassSelectionState.activeInCurrentWorld &&
         ClassSelectionState.selectionRequired && ClassSelectionState.selectionMode == mode
 
     private fun validateDimensionLength(dimension: String): Boolean {
@@ -78,18 +80,16 @@ object ClientOnboardingActions {
         return false
     }
 
-    private fun currentLock(): PendingRespawnSelection? {
-        val player = Minecraft.getInstance().player ?: return null
-        val point = ClassSelectionState.lockedRespawn ?: return null
+    private fun currentSite(mc: Minecraft): PendingRespawnSelection? {
+        val player = mc.player ?: return null
         val dimension = player.level().dimension().location().toString()
         if (!validateDimensionLength(dimension)) return null
-        if (point.dim != dimension || abs(point.x.toLong() - player.blockX) > 1 ||
-            abs(point.y.toLong() - player.blockY) > 1 || abs(point.z.toLong() - player.blockZ) > 1) {
-            clearLockedRespawn()
-            ClassSelectionState.showNotice("You moved away from the locked spawn. Lock your current site again.")
-            return null
-        }
-        return point
+        return PendingRespawnSelection(dimension, player.blockX, player.blockY, player.blockZ)
+    }
+
+    private fun currentLock(): PendingRespawnSelection? {
+        if (ClassSelectionState.lockedRespawn == null) lockCurrentRespawn(Minecraft.getInstance())
+        return ClassSelectionState.lockedRespawn
     }
 
     internal fun markSelectionSubmitted() {

@@ -3,6 +3,7 @@ package com.goodcontent.scoutyourspawn.integration
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -26,6 +27,12 @@ class DoorBridgeAvailabilityTest {
         assertFalse(dispatcher.contains("Class.forName("))
         assertFalse(dispatcher.contains("getDeclaredMethod("))
         assertFalse(client.contains("Class.forName("))
+    }
+
+    @Test fun optionalFixtureSkipsOldBridgeButPairedFixtureCannotSkipIt() {
+        assertFalse(doorFixtureAvailable(compatible = false, required = false))
+        assertFailsWith<IllegalStateException> { doorFixtureAvailable(compatible = false, required = true) }
+        assertTrue(doorFixtureAvailable(compatible = true, required = true))
     }
 
     @Test fun onlyThePinnedContractVersionIsAccepted() {

@@ -53,6 +53,13 @@ public final class PlaytestLogContractTest {
         String bounded = sink.messages.get(sink.messages.size() - 1);
         check(bounded.substring(bounded.indexOf("BC_PLAYTEST")).length() <= 2048, "record too long");
         check(bounded.contains("truncated=true"), "truncation not reported");
+        log.event("action", "quoted", "server", "accepted", "test", () -> PlaytestLog.fields("keep", 7, "long", "a \\😀\"".repeat(800)));
+        check(sink.messages.get(sink.messages.size() - 1).endsWith(" keep=7 truncated=true"), "partial quoted field retained");
+        log.event("a".repeat(90), "c", "server", "observed", "first", () -> "");
+        log.event("a".repeat(90), "c", "server", "observed", "second", () -> "");
+        log.reset("server");
+        String summary = sink.messages.get(sink.messages.size() - 1);
+        check(summary.contains(".reason=first") && summary.contains(".reason=second"), "summary count labels collided");
     }
     @Test public void traceRequiresValidMatchingFocusAndExpiresWithoutRearming() {
         Capture sink = new Capture(); sink.trace = true;
@@ -82,6 +89,25 @@ public final class PlaytestLogContractTest {
         props.setProperty("bc.playtest.trace.test_mod.pos", "9999999999,0,0");
         check(!new PlaytestLog("test_mod", sink, now::get, props).traceEnabled("detail"), "overflowing block coordinate accepted");
     }
+    @Test public void nonmatchingEventsOnlyReportExpiryAfterAFirstMatch() {
+        Capture sink = new Capture(); sink.trace = true; sink.debug = false;
+        AtomicLong now = new AtomicLong();
+        var props = new Properties(); props.setProperty("bc.playtest.trace.test_mod.dimension", "minecraft:overworld");
+        props.setProperty("bc.playtest.trace.test_mod.pos", "1,2,3");
+        PlaytestLog log = new PlaytestLog("test_mod", sink, now::get, props);
+        PlaytestLog.Context other = PlaytestLog.Context.server("minecraft:the_nether", 4);
+        var never = (java.util.function.Supplier<String>) () -> { throw new AssertionError("nonmatching context evaluated"); };
+        log.trace("detail", "early", other, "observed", "read", never);
+        now.set(60_000_000_000L);
+        log.trace("detail", "still_early", other, "observed", "read", never);
+        check(sink.messages.isEmpty() && log.traceEnabled("detail"), "nonmatch started a trace window");
+        log.trace("detail", "match", new PlaytestLog.Context("server", "minecraft:overworld", 5, "", "1,2,3"), "observed", "read", () -> "");
+        now.set(120_000_000_000L);
+        log.trace("detail", "post_window", other, "observed", "read", never);
+        check(sink.messages.size() == 2 && sink.messages.get(1).contains("trace_expired")
+                && !sink.messages.get(1).contains("minecraft:the_nether"), "expiry depends on a matching event");
+        check(!log.traceEnabled("detail") && sink.messages.size() == 2, "precheck duplicated expiry notice");
+    }
     @Test public void sourceIdentityIsBoundedAndRejectsOtherModsOrMalformedMetadata() {
         PlaytestLog log = new PlaytestLog("test_mod", new Capture(), () -> 0L, new Properties());
         String head = "a".repeat(40);
@@ -110,6 +136,7 @@ public final class PlaytestLogContractTest {
         tests.disabledIsLazyAndStatusIsExplicit(); tests.globalBudgetSummariesAndTeardownDoNotRearmAllowance();
         tests.boundedCardinalityEscapingAndLength(); tests.traceRequiresValidMatchingFocusAndExpiresWithoutRearming();
         tests.concurrentProducersShareOneBudget(); tests.sourceIdentityIsBoundedAndRejectsOtherModsOrMalformedMetadata();
-        System.out.println("PlaytestLog contract: 6 cases passed");
+        tests.nonmatchingEventsOnlyReportExpiryAfterAFirstMatch();
+        System.out.println("PlaytestLog contract: 7 cases passed");
     }
 }

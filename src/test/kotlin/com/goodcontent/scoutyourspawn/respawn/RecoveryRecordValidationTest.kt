@@ -13,7 +13,9 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class RecoveryRecordValidationTest {
     @BeforeTest fun bootstrap() {
@@ -45,6 +47,62 @@ class RecoveryRecordValidationTest {
         assertNull(RecoveryRecordData.readablePageSlots(page))
         page.put("Items", ListTag())
         assertEquals(emptySet(), RecoveryRecordData.readablePageSlots(page))
+    }
+
+    private fun playerSave(owner: UUID, persistent: CompoundTag = CompoundTag()) = CompoundTag().apply {
+        putUUID("UUID", owner)
+        put("ForgeData", persistent)
+    }
+
+    private fun record(owner: UUID) = RecoveryRecordData.Record(UUID.randomUUID(), owner, "minecraft:overworld",
+        listOf(BlockPos(3, 70, 6)), listOf(NonNullList.withSize(54, ItemStack.EMPTY)))
+
+    @Test fun `offline receipt survives restart until the matching owner saves both references clear`() {
+        val owner = UUID.randomUUID()
+        val record = record(owner)
+        val data = RecoveryRecordData().apply { keep(record); retireResolved(record) }
+        val reloaded = RecoveryRecordData.load(data.save(CompoundTag()))
+        val receipt = record.id
+        val empty = CompoundTag()
+        val pending = CompoundTag().apply { putUUID(RecoveryCustody.EPISODE, receipt) }
+        val invalid = CompoundTag().apply { putString(RecoveryCustody.EPISODE, "bad tag") }
+        assertTrue(reloaded.hasReceiptOrRecord(receipt))
+        assertFalse(reloaded.mayAcknowledge(owner, pending))
+        reloaded.acknowledgeSavedPlayer(owner, empty, playerSave(owner, pending))
+        reloaded.acknowledgeSavedPlayer(owner, pending, playerSave(owner))
+        reloaded.acknowledgeSavedPlayer(owner, empty, playerSave(UUID.randomUUID()))
+        reloaded.acknowledgeSavedPlayer(owner, empty, playerSave(owner, invalid))
+        assertTrue(reloaded.hasReceiptOrRecord(receipt))
+        assertFalse(reloaded.isDirty)
+        assertTrue(reloaded.mayAcknowledge(owner, empty))
+        reloaded.acknowledgeSavedPlayer(owner, empty, playerSave(owner))
+        assertFalse(reloaded.hasReceiptOrRecord(receipt))
+        assertTrue(reloaded.isDirty)
+        assertFalse(RecoveryRecordData.load(reloaded.save(CompoundTag())).hasReceiptOrRecord(receipt))
+    }
+
+    @Test fun `recovery emptied long after a saved clear needs no receipt`() {
+        val owner = UUID.randomUUID()
+        val record = record(owner)
+        record.inventories.single()[0] = ItemStack(Items.DIAMOND)
+        val data = RecoveryRecordData().apply { keep(record) }
+        data.acknowledgeSavedPlayer(owner, CompoundTag(), playerSave(owner))
+        val reloaded = RecoveryRecordData.load(data.save(CompoundTag()))
+        val active = assertNotNull(reloaded.records[record.id])
+        assertTrue(active.referenceCleared)
+        active.inventories.single()[0] = ItemStack.EMPTY
+        reloaded.retireResolved(active)
+        assertFalse(reloaded.hasReceiptOrRecord(record.id))
+    }
+
+    @Test fun `anonymous old receipts stay intact instead of assuming the wrong owner`() {
+        val id = UUID.randomUUID()
+        val owner = UUID.randomUUID()
+        val tag = CompoundTag().apply { put("Emptied", ListTag().apply { add(CompoundTag().apply { putUUID("Id", id) }) }) }
+        val data = RecoveryRecordData.load(tag)
+        assertFalse(data.mayAcknowledge(owner, CompoundTag()))
+        data.acknowledgeSavedPlayer(owner, CompoundTag(), playerSave(owner))
+        assertTrue(data.hasReceiptOrRecord(id))
     }
 
     @Test fun `repair keeps an occupied binding and moves a stale or drained shell to confirmed gear`() {

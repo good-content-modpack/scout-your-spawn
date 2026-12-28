@@ -1,5 +1,7 @@
 import groovy.json.JsonSlurper
 import java.util.zip.ZipFile
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
@@ -43,6 +45,7 @@ java {
 
 // Nonshipping source fixture identity, never a gameplay/diagnostic correlation ID.
 val nativeGameTestDirectory = layout.buildDirectory.dir("gametest/${UUID.randomUUID()}").get().asFile
+val clientProviders by sourceSets.creating
 
 minecraft {
     mappings("parchment", property("parchment_version") as String)
@@ -63,6 +66,7 @@ minecraft {
 
         create("client") {
             property("forge.enabledGameTestNamespaces", property("mod_id") as String)
+            mods.getByName(property("mod_id") as String).source(clientProviders)
         }
         create("server") {
             property("forge.enabledGameTestNamespaces", property("mod_id") as String)
@@ -77,17 +81,41 @@ minecraft {
 
 // CI and fresh-release builds provide verified runtime JARs explicitly.
 // Ordinary local builds retain the canonical sibling build/libs convention.
-fun betterContentJar(repository: String, artifact: String): java.io.File {
-    val directory = providers.environmentVariable("BC_CUSTOM_MOD_JAR_DIR").orNull
+val customProviderDir = providers.environmentVariable("BC_CUSTOM_MOD_JAR_DIR")
+fun betterContentLocation(repository: String, artifact: String): java.io.File =
+    customProviderDir.orNull?.takeIf(String::isNotBlank)?.let { file(it).resolve(artifact) }
+        ?: file("../$repository/build/libs/$artifact")
+
+fun betterContentJar(repository: String, artifact: String) = providers.provider {
+    val directory = customProviderDir.orNull
     require(directory == null || directory.isNotBlank()) { "BC_CUSTOM_MOD_JAR_DIR must not be blank" }
-    val jar = if (directory == null) file("../$repository/build/libs/$artifact") else file(directory).resolve(artifact)
-    require(jar.isFile) {
-        "Missing Good Content provider $artifact at $jar; prepare BC_CUSTOM_MOD_JAR_DIR or build $repository first"
+    betterContentLocation(repository, artifact).also { jar ->
+        require(jar.isFile) {
+            "Missing Good Content provider $artifact at $jar; prepare BC_CUSTOM_MOD_JAR_DIR or build $repository first"
+        }
     }
-    return jar
 }
 
+val hudArtifact = "hud-notification-library-1.0.1.jar"
+val hudRepository = "hud-notification-library"
+val hudJar = betterContentJar(hudRepository, hudArtifact)
+val hudLocalGroup = "goodcontent.scout.hud"
+
 repositories {
+    withType<org.gradle.api.artifacts.repositories.MavenArtifactRepository>().configureEach {
+        if (url?.scheme != "file") content { excludeGroup(hudLocalGroup) }
+    }
+    withType<org.gradle.api.artifacts.repositories.IvyArtifactRepository>().configureEach {
+        if (url?.scheme != "file") content { excludeGroup(hudLocalGroup) }
+    }
+    ivy {
+        name = "scoutClientHudProvider"
+        // Repository routing needs the path, not the JAR's existence, at configuration time.
+        url = betterContentLocation(hudRepository, hudArtifact).parentFile.toURI()
+        patternLayout { artifact("[artifact]-[revision].[ext]") }
+        metadataSources { artifact() }
+        content { includeGroup(hudLocalGroup) }
+    }
     maven("https://maven.minecraftforge.net")
     maven("https://maven.theillusivec4.top/")
     maven("https://thedarkcolour.github.io/KotlinForForge/")
@@ -107,12 +135,13 @@ dependencies {
     compileOnly(fg.deobf(curiosApiNotation))
     runtimeOnly(fg.deobf("top.theillusivec4.curios:curios-forge:${property("curios_version")}"))
     compileOnly(files(betterContentJar("lineage-world-succession-and-inheritance", "lineage-world-succession-and-inheritance-0.1.0.jar")))
-    compileOnly(files(betterContentJar("hud-notification-library", "hud-notification-library-1.0.1.jar")))
+    compileOnly(files(hudJar))
+    add(clientProviders.runtimeOnlyConfigurationName, fg.deobf("$hudLocalGroup:hud-notification-library:1.0.1"))
     // Paired Door API; classes override permits compilation without packaging a runtime JAR.
-    val doorClasses = providers.gradleProperty("bcDeathsDoorClasses").orNull
-    compileOnly(files(if (doorClasses == null)
-        betterContentJar("deaths-door-injuries-and-treatment", "deaths-door-injuries-and-treatment-1.0.0.jar")
-    else file(doorClasses).also { require(it.isDirectory) { "bcDeathsDoorClasses must name compiled Door classes" } }))
+    val doorClasses = providers.gradleProperty("bcDeathsDoorClasses").map { path ->
+        file(path).also { require(it.isDirectory) { "bcDeathsDoorClasses must name compiled Door classes" } }
+    }
+    compileOnly(files(doorClasses.orElse(betterContentJar("deaths-door-injuries-and-treatment", "deaths-door-injuries-and-treatment-1.0.0.jar"))))
     runtimeOnly(deobf("com.simibubi.create:create-${property("minecraft_version")}:${property("create_version")}:slim"))
     runtimeOnly(deobf("net.createmod.ponder:Ponder-Forge-${property("minecraft_version")}:${property("ponder_version")}"))
     runtimeOnly(deobf("dev.engine-room.flywheel:flywheel-forge-${property("minecraft_version")}:${property("flywheel_version")}"))
@@ -140,6 +169,7 @@ tasks.named<JavaCompile>("compileJava") {
 }
 
 tasks.named<Jar>("jar") {
+    destinationDirectory.set(layout.buildDirectory.dir("intermediates/devJar"))
     dependsOn(tasks.named("compileJava"))
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from(generatedRefmap) { rename { "scout_your_spawn.refmap.json" } }
@@ -178,14 +208,23 @@ val verifyRuntimeRefmap by tasks.registering {
     }
 }
 
-val stageRuntimeJar by tasks.registering(Copy::class) {
+val stageRuntimeJar by tasks.registering {
     group = "build"
-    description = "Stages the reobfuscated runtime jar into build/libs using the canonical release filename."
-    // Validate the final reobfuscated source before copying; never depend back on staging.
+    description = "Stages the verified reobfuscated runtime jar under the canonical release filename."
     dependsOn(verifyRuntimeRefmap)
-    from(layout.buildDirectory.file("reobfJar/output.jar"))
-    into(layout.buildDirectory.dir("libs"))
-    rename { "${base.archivesName.get()}-$version.jar" }
+    val source = layout.buildDirectory.file("reobfJar/output.jar")
+    val target = layout.buildDirectory.file("libs/${base.archivesName.get()}-$version.jar")
+    inputs.file(source)
+    outputs.file(target)
+    doLast {
+        val output = target.get().asFile.toPath()
+        Files.createDirectories(output.parent)
+        val temp = Files.createTempFile(output.parent, ".scout-runtime-", ".jar")
+        try {
+            Files.copy(source.get().asFile.toPath(), temp, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(temp, output, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        } finally { Files.deleteIfExists(temp) }
+    }
 }
 
 tasks.named("assemble") {

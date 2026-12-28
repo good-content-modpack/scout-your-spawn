@@ -7,7 +7,9 @@ def prepareNativeProperties = { File properties ->
     }
 }
 def verifyNativeDiagnostics = { String text ->
-    def failures = text.readLines().findAll { (it =~ /\[[^\]\r\n]*\/(?:ERROR|FATAL)\]/).find() }
+    def failures = text.readLines().findAll {
+        (it =~ /^\[(?:[0-9]{2}[A-Z][a-z]{2}[0-9]{4} )?[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{3})?\] \[[^\]\r\n]+\/(?:ERROR|FATAL)\](?:\s|$)/).find()
+    }
     if (failures) throw new GradleException('Native GameTest ERROR/FATAL requires diagnosis: ' + failures.join('\n'))
 }
 
@@ -87,9 +89,10 @@ tasks.register('verifyNativeGameTestFixtureGuard') {
         properties.text = existing
         prepareNativeProperties(properties)
         if (properties.text != existing) throw new GradleException('Preparation overwrote existing native settings')
-        verifyNativeDiagnostics('[00:00:00] [main/INFO] Native fixture ready')
+        verifyNativeDiagnostics('[00:00:00] [main/INFO] Received [worker/ERROR]')
+        verifyNativeDiagnostics('[17Oct2026 11:31:27.496] [main/INFO] [example/]: Received [worker/FATAL]')
         ['[00:00:00] [main/ERROR] Synthetic missing settings',
-         '[00:00:00] [Server thread/FATAL] Synthetic native failure'].each { invalid ->
+         '[17Oct2026 11:31:27.496] [Server thread/FATAL] [example/]: Synthetic native failure'].each { invalid ->
             boolean rejected = false
             try { verifyNativeDiagnostics(invalid) } catch (GradleException expected) { rejected = true }
             if (!rejected) throw new GradleException('Native diagnostic guard accepted synthetic failure')

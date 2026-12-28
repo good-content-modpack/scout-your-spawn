@@ -25,6 +25,7 @@ class RecoveryRecordData : SavedData() {
         var inventories = inventories
             private set
         internal var transferInFlight = false
+        internal var referenceCleared = false
         private var audit: List<AuditSlot>? = null
         var failure: String? = null
             private set
@@ -52,10 +53,15 @@ class RecoveryRecordData : SavedData() {
         }
         fun clearAudit() { audit = null; failure = null; failureTick = 0 }
     }
-    val records = linkedMapOf<UUID, Record>()
+    private val storedRecords = linkedMapOf<UUID, Record>()
+    val records: Map<UUID, Record> get() = storedRecords
     // Preserve undecodable entries, but never present them as empty, collectable pages.
     private val quarantinedRecords = mutableListOf<CompoundTag>()
-    val emptied = linkedSetOf<UUID>() // receipt for a dead player if others extracted everything first
+    private val receipts = linkedSetOf<UUID>()
+    val emptied: Set<UUID> get() = receipts
+    // Old receipts have no owner; retain them instead of guessing or risking a double debit.
+    private val receiptOwners = hashMapOf<UUID, UUID>()
+    private val awaitingReferenceClear = hashMapOf<UUID, MutableSet<UUID>>()
 
     override fun save(tag: CompoundTag): CompoundTag {
         val list = ListTag()
@@ -63,6 +69,7 @@ class RecoveryRecordData : SavedData() {
             val entry = CompoundTag()
             entry.putUUID("Id", record.id)
             entry.putUUID("Owner", record.owner)
+            if (record.referenceCleared) entry.putBoolean("ReferenceCleared", true)
             entry.putString("Dimension", record.dimension)
             val pages = ListTag()
             record.pages.forEachIndexed { index, pos ->
@@ -88,15 +95,70 @@ class RecoveryRecordData : SavedData() {
         }
         quarantinedRecords.forEach { list.add(it.copy()) }
         tag.put("Records", list)
-        val receipts = ListTag()
-        emptied.forEach { id ->
-            val receipt = CompoundTag(); receipt.putUUID("Id", id); receipts.add(receipt)
-        }
-        tag.put("Emptied", receipts)
+        tag.put("Emptied", ListTag().apply {
+            receipts.forEach { id -> add(CompoundTag().also { receipt ->
+                receipt.putUUID("Id", id)
+                receiptOwners[id]?.let { receipt.putUUID("Owner", it) }
+            }) }
+        })
         return tag
     }
 
-    fun keep(record: Record) { records[record.id] = record; setDirty() }
+    internal fun hasReceiptOrRecord(id: UUID) = id in records || id in emptied ||
+        quarantinedRecords.any { it.hasUUID("Id") && it.getUUID("Id") == id }
+
+    fun keep(record: Record) {
+        store(record)
+        setDirty()
+    }
+
+    private fun store(record: Record) {
+        storedRecords[record.id] = record
+        if (!record.referenceCleared) awaitingReferenceClear.getOrPut(record.owner) { linkedSetOf() }.add(record.id)
+    }
+
+    internal fun discardRecord(record: Record) {
+        if (!storedRecords.remove(record.id, record)) return
+        awaitingReferenceClear[record.owner]?.let { ids ->
+            ids.remove(record.id)
+            if (ids.isEmpty()) awaitingReferenceClear.remove(record.owner)
+        }
+        setDirty()
+    }
+
+    internal fun mayAcknowledge(owner: UUID, persistent: CompoundTag): Boolean {
+        val ids = awaitingReferenceClear[owner] ?: return false
+        val referenced = recoveryReferences(persistent) ?: return false
+        return ids.any { it !in referenced }
+    }
+
+    /** Read back the canonical player save. Forge's save event alone does not prove safeReplaceFile succeeded. */
+    internal fun acknowledgeSavedPlayer(owner: UUID, live: CompoundTag, saved: CompoundTag) {
+        if (!saved.hasUUID("UUID") || saved.getUUID("UUID") != owner || !saved.contains("ForgeData", Tag.TAG_COMPOUND.toInt())) return
+        val savedReferences = recoveryReferences(saved.getCompound("ForgeData")) ?: return
+        val liveReferences = recoveryReferences(live) ?: return
+        val ids = awaitingReferenceClear[owner] ?: return
+        val cursor = ids.iterator()
+        while (cursor.hasNext()) {
+            val id = cursor.next()
+            if (id in savedReferences || id in liveReferences) continue
+            storedRecords[id]?.takeIf { it.owner == owner }?.let { it.referenceCleared = true }
+            if (receiptOwners.remove(id, owner)) receipts.remove(id)
+            cursor.remove()
+            setDirty()
+        }
+        if (ids.isEmpty()) awaitingReferenceClear.remove(owner)
+    }
+
+    internal fun retireResolved(record: Record) {
+        if (!record.empty() || record.unresolved() || record.transferInFlight || !storedRecords.remove(record.id, record)) return
+        if (!record.referenceCleared) {
+            receipts += record.id
+            receiptOwners[record.id] = record.owner
+        }
+        setDirty()
+    }
+
     fun touch() { setDirty() }
     internal data class Binding(val id: UUID, val page: Int)
 
@@ -157,17 +219,23 @@ class RecoveryRecordData : SavedData() {
             }
             // Empty public pages can stop owning a physical shell even when their private
             // debit audit must be retained. Only a resolved record is eligible for a receipt.
-            if (record.empty() && !record.unresolved() && record.pages.all(level::hasChunkAt)) {
-                records.remove(record.id)
-                emptied += record.id
-                setDirty()
-            }
+            if (record.empty() && !record.unresolved() && record.pages.all(level::hasChunkAt)) retireResolved(record)
         }
     }
 
     companion object {
         fun get(server: MinecraftServer): RecoveryRecordData = server.overworld().dataStorage.computeIfAbsent(
             { tag -> load(tag) }, { RecoveryRecordData() }, "scout_your_spawn_recoveries")
+        private fun recoveryReferences(tag: CompoundTag): Set<UUID>? {
+            val references = mutableSetOf<UUID>()
+            for (key in listOf(RecoveryCustody.EPISODE, RecoveryCustody.RECOVERY)) {
+                if (!tag.contains(key)) continue
+                if (!tag.hasUUID(key)) return null
+                references.add(tag.getUUID(key))
+            }
+            return references
+        }
+
         internal fun load(tag: CompoundTag): RecoveryRecordData = RecoveryRecordData().apply {
             val entries = tag.getList("Records", Tag.TAG_COMPOUND.toInt())
             val counts = (0 until entries.size).map { entries.getCompound(it) }.filter { it.hasUUID("Id") }
@@ -205,11 +273,21 @@ class RecoveryRecordData : SavedData() {
                     record.failAudit(entry.getString("Failure").ifBlank { "unresolved source transfer" },
                         entry.getLong("FailureTick"))
                 }
-                records[id] = record
+                record.referenceCleared = entry.getBoolean("ReferenceCleared")
+                store(record)
             }
-            val receipts = tag.getList("Emptied", Tag.TAG_COMPOUND.toInt())
-            for (i in 0 until receipts.size) if (receipts.getCompound(i).hasUUID("Id"))
-                emptied += receipts.getCompound(i).getUUID("Id")
+            val savedReceipts = tag.getList("Emptied", Tag.TAG_COMPOUND.toInt())
+            for (i in 0 until savedReceipts.size) {
+                val entry = savedReceipts.getCompound(i)
+                if (!entry.hasUUID("Id")) continue
+                val id = entry.getUUID("Id")
+                receipts += id
+                if (entry.hasUUID("Owner")) {
+                    val owner = entry.getUUID("Owner")
+                    receiptOwners[id] = owner
+                    awaitingReferenceClear.getOrPut(owner) { linkedSetOf() }.add(id)
+                }
+            }
         }
 
         internal fun readablePageSlots(page: CompoundTag): Set<Int>? {

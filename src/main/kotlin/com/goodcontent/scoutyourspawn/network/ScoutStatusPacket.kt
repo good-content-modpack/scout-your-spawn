@@ -30,17 +30,24 @@ data class ScoutStatusPacket(val episode: UUID, val available: Boolean, val pend
                              val error: String = "", val location: String = "",
                              val watching: Boolean = false, val impulse: Vec3 = Vec3.ZERO) {
     companion object {
+        val RESET = UUID(0, 0)
+        private const val ERROR_LIMIT = 256
+        private const val LOCATION_LIMIT = 160
+
+        internal fun displayLocation(location: String): String = if (location.length <= LOCATION_LIMIT) location
+            else "…" + location.takeLast(LOCATION_LIMIT - 1) // keep the coordinate suffix
+
         fun encode(packet: ScoutStatusPacket, buf: FriendlyByteBuf) {
             buf.writeUUID(packet.episode)
             buf.writeBoolean(packet.available)
             buf.writeBoolean(packet.pending)
-            buf.writeUtf(packet.error, 256)
-            buf.writeUtf(packet.location, 160)
+            buf.writeUtf(packet.error.take(ERROR_LIMIT), ERROR_LIMIT)
+            buf.writeUtf(displayLocation(packet.location), LOCATION_LIMIT)
             buf.writeBoolean(packet.watching)
             if (packet.watching) buf.writeDouble(packet.impulse.x).writeDouble(packet.impulse.y).writeDouble(packet.impulse.z)
         }
         fun decode(buf: FriendlyByteBuf): ScoutStatusPacket {
-            val status = ScoutStatusPacket(buf.readUUID(), buf.readBoolean(), buf.readBoolean(), buf.readUtf(256), buf.readUtf(160))
+            val status = ScoutStatusPacket(buf.readUUID(), buf.readBoolean(), buf.readBoolean(), buf.readUtf(ERROR_LIMIT), buf.readUtf(LOCATION_LIMIT))
             return if (!buf.readBoolean()) status else status.copy(watching = true,
                 impulse = Vec3(buf.readDouble(), buf.readDouble(), buf.readDouble()))
         }
@@ -48,10 +55,11 @@ data class ScoutStatusPacket(val episode: UUID, val available: Boolean, val pend
 
         fun handle(packet: ScoutStatusPacket, context: Supplier<NetworkEvent.Context>) {
             val ctx = context.get()
-            val requested = watchReply.claim(ctx.networkManager, packet)
+            val origin = ctx.networkManager
+            val requested = watchReply.claim(origin, packet)
             // Queue the offer before replying so the native clone cannot overtake it. No client
             // objects are read here. The server still validates final death and the exact episode.
-            ctx.enqueueWork { DoorBridgeAvailability.receiveClient(packet, requested) }
+            ctx.enqueueWork { DoorBridgeAvailability.receiveClient(origin, packet, requested) }
             if (requested) ClassSelectorNetwork.CHANNEL.reply(
                 ScoutRequestPacket(packet.episode, ScoutRequestPacket.Action.WATCH), ctx)
             ctx.packetHandled = true

@@ -5,7 +5,9 @@
   "compatibilityLevel": "JAVA_17",
   "refmap": "scout_your_spawn.refmap.json",
   "mixins": [
-    "ServerLevelMixin"
+    "ServerLevelMixin",
+    "WatchTeleportAccessor",
+    "GameTestInfoAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

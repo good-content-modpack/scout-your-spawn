@@ -63,6 +63,35 @@ class ClassSelectionStateTest {
     }
 
     @Test
+    fun sameModeCatalogReplacementReconcilesTheLockWithoutLosingRespawn() {
+        val state = ClassSelectionState
+        val miner = ClassKit("miner", "Miner", "Dig", "Hard", emptyList())
+        val scout = miner.copy(id = "scout", title = "Scout")
+        val respawn = PendingRespawnSelection("minecraft:overworld", 4, 72, -12)
+        state.activeInCurrentWorld = true
+        state.selectionMode = SelectionMode.CLASS
+        state.selectionRequired = true
+        state.replaceKits(listOf(miner, scout))
+        state.lockedClassId = miner.id
+        state.lockedRespawn = respawn
+        assertTrue(state.canBeginLockedClass())
+
+        state.replaceKits(listOf(scout, miner.copy(title = "Updated miner")))
+        assertTrue(state.canBeginLockedClass())
+        assertEquals("Updated miner", state.kits.last().title)
+
+        state.replaceKits(listOf(scout))
+        assertNull(state.lockedClassId)
+        assertEquals(respawn, state.lockedRespawn)
+        assertFalse(state.canBeginLockedClass())
+        assertFalse(state.isAvailableClass(miner.id))
+        state.lockedClassId = scout.id
+        assertTrue(state.canBeginLockedClass())
+        state.selectionRequired = false
+        assertFalse(state.canBeginLockedClass())
+    }
+
+    @Test
     fun noneModeDoesNotRequireSelectionPayloads() {
         ClassSelectionState.selectionMode = SelectionMode.NONE
 
@@ -107,6 +136,25 @@ class ClassSelectionStateTest {
         assertEquals(1, ClassSelectionState.embarkPurchases["logs"])
         assertEquals(1, ClassSelectionState.embarkPurchases["shield"])
         assertEquals(4, ClassSelectionState.spentEmbarkPoints())
+    }
+
+    @Test
+    fun obsoleteEmbarkUiCannotBuyOrRemoveAgainstRepricedCatalog() {
+        val prior = poolItem(id = "logs", cost = 1, maxPurchases = 3)
+        val changed = prior.copy(cost = 3, maxPurchases = 1)
+        ClassSelectionState.pointQuota = 4
+        ClassSelectionState.embarkItems = listOf(prior)
+        ClassSelectionState.addEmbarkPurchase(prior)
+        ClassSelectionState.embarkItems = listOf(changed)
+        ClassSelectionState.reconcileEmbarkPurchases()
+        ClassSelectionState.removeEmbarkPurchase(prior)
+        ClassSelectionState.addEmbarkPurchase(prior)
+        assertEquals(1, ClassSelectionState.embarkPurchases["logs"])
+        assertEquals(3, ClassSelectionState.spentEmbarkPoints())
+        ClassSelectionState.embarkItems = emptyList()
+        ClassSelectionState.reconcileEmbarkPurchases()
+        ClassSelectionState.addEmbarkPurchase(prior)
+        assertTrue(ClassSelectionState.embarkPurchases.isEmpty())
     }
 
     @Test

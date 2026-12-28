@@ -39,21 +39,20 @@ object RecoveryCustody {
     fun watching(player: ServerPlayer): Boolean = player.persistentData.getBoolean(WATCH)
 
     fun copyWatchEpisode(old: ServerPlayer, next: ServerPlayer) {
-        for (key in listOf(WATCH, EPISODE, DEATH_DIM, DEATH_X, DEATH_Y, DEATH_Z, FINAL_TICK, SCOUT_ORIGIN))
+        for (key in listOf(WATCH, EPISODE, DEATH_DIM, DEATH_X, DEATH_Y, DEATH_Z, FINAL_TICK, SCOUT_ORIGIN, REQUESTED))
             old.persistentData.get(key)?.let { next.persistentData.put(key, it.copy()) }
     }
 
     fun eligible(player: ServerPlayer): Boolean =
         ClassSelectorScope.isActiveIn(player.server) && OnboardingIntegration.hasCompletedOnboarding(player) &&
-            PersonalRespawnService.hasRespawnPoint(player) && !player.server.isHardcore &&
+            !PersonalRespawnService.isReselectingSpawn(player) && !player.server.isHardcore &&
             (!player.isSpectator || watching(player)) && !player.isCreative
 
     /** FinalDeath notification only: no item/block/custody changes before native drops complete. */
     fun beginEpisode(player: ServerPlayer) {
         if (!eligible(player)) return
-        val previous = PersonalRespawnService.getRespawnPoint(player) ?: return
-        val originLevel = PersonalRespawnService.resolveLevel(player.server, previous.dim) ?: return
-        if (!validRecoveryOrigin(originLevel, BlockPos(previous.x, previous.y, previous.z))) return
+        val previous = PersonalRespawnService.retainedMarker(player.persistentData)
+        // Watch and return don't require a usable cache site. Check it only on relocation.
         val tag = player.persistentData
         tag.putUUID(EPISODE, UUID.randomUUID())
         tag.putString(DEATH_DIM, player.serverLevel().dimension().location().toString())
@@ -61,7 +60,8 @@ object RecoveryCustody {
         tag.putInt(DEATH_Y, player.blockY)
         tag.putInt(DEATH_Z, player.blockZ)
         tag.putLong(FINAL_TICK, player.server.overworld().gameTime)
-        tag.put(SCOUT_ORIGIN, CompoundTag().apply {
+        tag.remove(SCOUT_ORIGIN)
+        if (previous != null) tag.put(SCOUT_ORIGIN, CompoundTag().apply {
             putString("dimension", previous.dim)
             putInt("x", previous.x); putInt("y", previous.y); putInt("z", previous.z)
         })
@@ -84,6 +84,7 @@ object RecoveryCustody {
         if (!spectator && (!player.isDeadOrDying ||
             tag.getString(DEATH_DIM) != player.serverLevel().dimension().location().toString())) return null
         val previous = previousSpawn(player) ?: return null
+        if (previous != PersonalRespawnService.retainedMarker(tag)) return null
         val dim = ResourceLocation.tryParse(previous.dim) ?: return null
         val level = player.server.getLevel(ResourceKey.create(Registries.DIMENSION, dim)) ?: return null
         val origin = BlockPos(previous.x, previous.y, previous.z)
@@ -94,6 +95,9 @@ object RecoveryCustody {
             if (tag.hasUUID(RECOVERY) && record == null && tag.getUUID(RECOVERY) !in data.emptied) return null
             return Result(record) // idempotent retry; never collect player slots again
         }
+        // The episode is also the durable transaction key. A newer recovery save
+        // must never let an older player snapshot issue a second debit.
+        if (data.hasReceiptOrRecord(tag.getUUID(EPISODE))) return null
         // Forge invalidates capabilities when the dead entity is removed, before the
         // death-screen click. Keep them available through the final slot readback only.
         val revive = player.isRemoved && ModList.get().isLoaded("curios")
@@ -108,15 +112,36 @@ object RecoveryCustody {
     private fun validRecoveryOrigin(level: ServerLevel, origin: BlockPos): Boolean =
         level.isInWorldBounds(origin) && level.isInWorldBounds(origin.below()) && level.worldBorder.isWithinBounds(origin)
 
-    private fun transferRetainedItems(player: ServerPlayer, level: ServerLevel, origin: BlockPos,
+    private fun transferRetainedItems(player: ServerPlayer, level: ServerLevel, home: BlockPos,
                                       data: RecoveryRecordData): Result? {
         val tag = player.persistentData
         val allSlots = gatherInventorySlots(player)
         val sources = allSlots.filter { !it.stack.isEmpty }
         if (sources.isEmpty()) { tag.putBoolean(READY, true); return Result(null) }
-        // Every page shares the saved feet position directly on the old marker.
+        // Prefer the marker, then a nearby empty, supported space. Never replace
+        // solids, fluids, containers or a neighbour's marker to install a cache.
+        level.getChunkAt(home)
+        for (candidate in BlockPos.withinManhattan(home, 3, 1, 3)) {
+            val pos = candidate.immutable()
+            if (!validRecoveryOrigin(level, pos) || !level.hasChunkAt(pos) ||
+                (player.isSpectator && player.blockPosition() == pos && player.serverLevel() === level)) continue
+            val state = level.getBlockState(pos)
+            val floor = level.getBlockState(pos.below())
+            if (!state.`is`(RecoveryCache.BLOCK.get()) && !(state.isAir && !state.hasBlockEntity() &&
+                (pos == home || !floor.`is`(RespawnMarker.BLOCK.get())) &&
+                floor.isFaceSturdy(level, pos.below(), net.minecraft.core.Direction.UP) &&
+                (pos == home || level.isEmptyBlock(pos.above())))) continue
+            val result = installAndTransfer(player, level, pos, data, allSlots, sources)
+            if (result != null || tag.getBoolean(FAILED)) return result
+        }
+        return null
+    }
+
+    private fun installAndTransfer(player: ServerPlayer, level: ServerLevel, origin: BlockPos, data: RecoveryRecordData,
+                                   allSlots: List<RecoverySource>, sources: List<RecoverySource>): Result? {
+        val tag = player.persistentData
         val places = List((sources.size + 53) / 54) { origin }
-        val id = UUID.randomUUID()
+        val id = tag.getUUID(EPISODE)
         // Pages begin empty: never put still-held player items in authoritative SavedData.
         val inventoryPages = List(places.size) { NonNullList.withSize(54, ItemStack.EMPTY) }
         val record = RecoveryRecordData.Record(id, player.uuid, level.dimension().location().toString(), places, inventoryPages)
@@ -126,31 +151,25 @@ object RecoveryCustody {
             player.server.overworld().gameTime)
         val existing = level.getBlockState(origin)
         val shared = existing.`is`(RecoveryCache.BLOCK.get())
-        if (existing.hasBlockEntity() && !shared) return null
-        var setupFinished = false
+        if (!shared && (!existing.isAir || existing.hasBlockEntity())) return null
         var cache: RecoveryCache.CacheEntity? = null
         record.transferInFlight = true
         try {
             if (!shared && !level.setBlockAndUpdate(origin, RecoveryCache.BLOCK.get().defaultBlockState())) return null
             cache = level.getBlockEntity(origin) as? RecoveryCache.CacheEntity ?: return null
+            if (cache.isRemoved || data.hasReceiptOrRecord(id)) return null
             data.keep(record)
-            setupFinished = true
-        } finally {
-            if (!setupFinished) {
-                if (data.records.remove(id, record)) data.touch()
-                if (shared) cache?.clearBinding(id)
-                else if (level.getBlockState(origin).`is`(RecoveryCache.BLOCK.get()) &&
-                    (cache == null || level.getBlockEntity(origin) === cache)) {
-                    level.setBlockAndUpdate(origin, existing)
-                }
-            }
-        }
-        // This flag is set before the first debit; any uncertain mutation fails Scout closed.
-        tag.putBoolean(FAILED, true)
-        tag.putUUID(RECOVERY, id)
-        tag.putString(LOCATION, "${record.dimension} ${origin.x} ${origin.y} ${origin.z}")
-        try {
+            // Stop probing shells once inventory reconciliation begins. Preflight failure
+            // owns no items, so discard this empty setup rather than issuing a receipt.
+            tag.putBoolean(FAILED, true)
             val credits = reconcileRecoveryTransfer(allSlots, { gatherInventorySlots(player) })
+            if (credits.outcome == TransferOutcome.UNCHANGED) {
+                data.discardRecord(record)
+                return null
+            }
+            tag.putUUID(RECOVERY, id)
+            val location = "${record.dimension} ${origin.x} ${origin.y} ${origin.z}"
+            if (credits.outcome != TransferOutcome.UNRESOLVED) tag.putString(LOCATION, location)
             // No live accessor sees any projected credits until reconciliation has finished.
             record.publishCredits(credits.stacks)
             if (credits.complete) {
@@ -158,11 +177,11 @@ object RecoveryCustody {
                 tag.putBoolean(READY, true)
                 tag.remove(FAILED)
             } else {
-                record.failAudit(if (credits.stacks.isEmpty()) "unverifiable inventory readback"
+                record.failAudit(if (credits.outcome == TransferOutcome.UNRESOLVED) "unverifiable inventory readback"
                     else "partial or unverifiable source transfer", player.server.overworld().gameTime)
                 tag.remove(READY)
                 log.error("Scout custody failed closed: episode {}, player {}, record {}, location {}; private audit retained",
-                    tag.getUUID(EPISODE), player.uuid, id, tag.getString(LOCATION), credits.failure)
+                    id, player.uuid, id, location, credits.failure)
             }
             data.touch()
             // The cache shell is repairable; a neighbor/BE callback must not undo the
@@ -178,6 +197,8 @@ object RecoveryCustody {
             return if (credits.complete) Result(record) else null
         } finally {
             record.transferInFlight = false
+            if (data.records[id] !== record && !shared && level.getBlockState(origin).`is`(RecoveryCache.BLOCK.get()) &&
+                (cache == null || level.getBlockEntity(origin) === cache)) level.setBlockAndUpdate(origin, existing)
         }
     }
 

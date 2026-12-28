@@ -7,12 +7,7 @@ import com.goodcontent.scoutyourspawn.embark.SelectionMode
 import com.goodcontent.scoutyourspawn.kit.ClassKit
 import kotlin.random.Random
 
-data class PendingRespawnSelection(
-    val dim: String,
-    val x: Int,
-    val y: Int,
-    val z: Int
-)
+typealias PendingRespawnSelection = com.goodcontent.scoutyourspawn.respawn.PersonalRespawnPoint
 
 object ClassSelectionState {
     private const val MAX_EXACT_RANDOMIZE_POINTS = 256
@@ -27,6 +22,7 @@ object ClassSelectionState {
     var promptOpen: Boolean = false
     var selectionRequired: Boolean = false
     var reselectingSpawn: Boolean = false
+    internal var previewClassId: String? = null
     var lockedClassId: String? = null
     var lockedRespawn: PendingRespawnSelection? = null
     var noticeText: String? = null
@@ -39,9 +35,25 @@ object ClassSelectionState {
         embarkPurchases.clear()
     }
 
+    internal fun replaceKits(newKits: List<ClassKit>) {
+        kits = newKits
+        if (lockedClassId != null && !isAvailableClass(lockedClassId.orEmpty())) lockedClassId = null
+    }
+
+    internal fun isAvailableClass(id: String): Boolean = id.isNotBlank() &&
+        id.length <= EmbarkPurchaseService.MAX_SELECTION_ID_LENGTH && kits.any { it.id == id }
+
+    internal fun canBeginLockedClass(): Boolean = activeInCurrentWorld && selectionRequired &&
+        selectionMode == SelectionMode.CLASS && lockedRespawn != null && lockedClassId?.let(::isAvailableClass) == true
+
     fun showNotice(message: String) {
         noticeText = message
         noticeTicksRemaining = 200
+    }
+
+    internal fun tickNotice(hudVisible: Boolean) {
+        if (!hudVisible || noticeTicksRemaining <= 0) return
+        if (--noticeTicksRemaining == 0) noticeText = null
     }
 
     fun hasSelectionOptions(): Boolean = when (selectionMode) {
@@ -66,6 +78,7 @@ object ClassSelectionState {
         .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
 
     fun canPurchase(item: EmbarkPoolItem): Boolean {
+        if (embarkItems.none { it == item }) return false
         val current = embarkPurchases[item.id] ?: 0
         val usedGrants = embarkPurchases.values.sumOf { it.toLong() }
         val usedItems = embarkItems.sumOf { (embarkPurchases[it.id] ?: 0).toLong() * it.count }
@@ -79,6 +92,7 @@ object ClassSelectionState {
     }
 
     fun removeEmbarkPurchase(item: EmbarkPoolItem) {
+        if (embarkItems.none { it == item }) return
         val current = embarkPurchases[item.id] ?: return
         if (current <= 1) {
             embarkPurchases.remove(item.id)
@@ -177,6 +191,7 @@ object ClassSelectionState {
         promptOpen = false
         selectionRequired = false
         reselectingSpawn = false
+        previewClassId = null
         noticeText = null
         noticeTicksRemaining = 0
         clearPendingLocks()
