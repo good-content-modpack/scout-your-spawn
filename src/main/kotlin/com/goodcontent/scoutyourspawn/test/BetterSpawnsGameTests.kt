@@ -156,9 +156,12 @@ object BetterSpawnsGameTests {
         val open = net.minecraft.world.level.block.state.properties.BlockStateProperties.OPEN
         val viewer = testPlayer(helper)
         viewer.setPos(shared.x + 0.5, shared.y + 0.5, shared.z + 0.5)
-        viewer.containerMenu = net.minecraft.world.inventory.ChestMenu.sixRows(1, viewer.inventory, cache)
-        level.players().add(viewer)
+        viewer.connection = net.minecraft.server.network.ServerGamePacketListenerImpl(
+            level.server, net.minecraft.network.Connection(net.minecraft.network.protocol.PacketFlow.SERVERBOUND), viewer)
+        // ContainerOpenersCounter queries the spatial entity index, not players().
+        level.addNewPlayer(viewer)
         try {
+            viewer.containerMenu = net.minecraft.world.inventory.ChestMenu.sixRows(1, viewer.inventory, cache)
             helper.assertTrue(level.getBlockState(shared).getValue(open), "Viewer must open the cache")
             helper.assertTrue(transfer(1) == shared, "Both recoveries must use the same adjacent cache")
             helper.assertTrue(level.getBlockState(shared).getValue(open), "Shared deposit must preserve the open state")
@@ -168,7 +171,7 @@ object BetterSpawnsGameTests {
         } finally {
             cache.stopOpen(viewer)
             viewer.containerMenu = viewer.inventoryMenu
-            level.players().remove(viewer)
+            level.removePlayerImmediately(viewer, net.minecraft.world.entity.Entity.RemovalReason.DISCARDED)
         }
         helper.assertTrue(!level.getBlockState(shared).getValue(open), "Last viewer must close the cache")
         helper.assertBlockPresent(Blocks.STONE, feet.above())
