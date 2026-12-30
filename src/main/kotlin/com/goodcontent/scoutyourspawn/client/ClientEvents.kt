@@ -68,6 +68,12 @@ object ClientForgeEvents {
     // modifier binding takes precedence over a plain K or mouse binding.
     private val mappings = net.minecraftforge.client.settings.KeyMappingLookup()
     internal var deathInput: ((Boolean) -> Boolean)? = null
+    internal var deathWatchActive: (() -> Boolean)? = null
+
+    // Queried by Player Footprints & Death Echoes without requiring either mod to install the other.
+    @JvmStatic
+    fun scouting(): Boolean = (ClassSelectionState.activeInCurrentWorld && ClassSelectionState.selectionRequired) ||
+        deathWatchActive?.invoke() == true
 
     private fun capture(action: Int, modifiers: Int, matches: Boolean) {
         if (!matches) return

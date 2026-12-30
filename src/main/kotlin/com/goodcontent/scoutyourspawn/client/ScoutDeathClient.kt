@@ -128,6 +128,7 @@ object ScoutDeathClient : ScoutDeathAction {
         if (registered) return
         DeathRecapOverlay.registerScoutAction(this)
         ClientForgeEvents.deathInput = ::captureChoice
+        ClientForgeEvents.deathWatchActive = { watch != null }
         // The death screen can be temporarily replaced (e.g. the quit confirmation).
         // Retire the episode on actual player replacement, not on a screen change.
         MinecraftForge.EVENT_BUS.addListener(EventPriority.NORMAL, false, ClientPlayerNetworkEvent.Clone::class.java) {
