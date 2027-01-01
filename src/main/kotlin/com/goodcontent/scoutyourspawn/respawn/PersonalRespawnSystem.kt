@@ -29,6 +29,7 @@ import net.minecraft.world.level.GameType
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.entity.monster.Enemy
 import kotlin.math.abs
+import kotlin.random.Random
 
 private const val FX_DURATION_TICKS = 60L
 private const val FX_PULSE_EVERY_TICKS = 2L
@@ -92,21 +93,14 @@ object PersonalRespawnService {
             val level = resolveLevel(server, point.dim) ?: continue
             val base = BlockPos(point.x, point.y - 1, point.z)
             if (!level.hasChunkAt(base) || !level.getBlockState(base).`is`(RespawnMarker.BLOCK.get())) continue
-            // Replace the first three sparks of each ascent, keeping one emission per step.
-            val step = (level.gameTime / 3 % 16).toInt()
-            val x = point.x + 0.5
-            val z = point.z + 0.5
-            when (step) {
-                0, 1 -> {
-                    val offset = if (step == 0) 0.3 else -0.3
-                    level.sendParticles(ParticleTypes.SOUL_FIRE_FLAME,
-                        x + offset, point.y + 0.08, z - offset, 0, -offset * 0.08, 0.025, offset * 0.08, 1.0)
-                }
-                2 -> level.sendParticles(ParticleTypes.SCULK_SOUL,
-                    x, point.y + 0.55, z, 0, 0.0, 0.06, 0.0, 1.0)
-                else -> level.sendParticles(ParticleTypes.END_ROD,
-                    x, point.y + step * 0.5, z, 0, 0.0, 0.012, 0.0, 1.0)
-            }
+            // Alternate every three ticks. Keep flames low and let souls rise a little higher.
+            val flame = level.gameTime / 3 % 2 == 0L
+            val rise = if (flame) Random.nextDouble(0.02, 0.03) else Random.nextDouble(0.035, 0.05)
+            level.sendParticles(
+                if (flame) ParticleTypes.SOUL_FIRE_FLAME else ParticleTypes.SCULK_SOUL,
+                point.x + Random.nextDouble(0.15, 0.85), point.y + 0.1, point.z + Random.nextDouble(0.15, 0.85),
+                0, 0.0, rise, 0.0, 1.0 // Zero count sends one particle with the specified velocity.
+            )
         }
     }
 

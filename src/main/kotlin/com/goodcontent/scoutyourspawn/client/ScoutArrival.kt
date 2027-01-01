@@ -32,7 +32,7 @@ internal object ScoutArrival {
             level.playLocalSound(player.x, player.y, player.z, SoundEvents.AMETHYST_BLOCK_CHIME, SoundSource.PLAYERS, 0.8f, 1.55f, false)
         }
         val base = origin ?: return
-        // Two blue strands lift past eye height and narrow into the marker's white trail.
+        // Two blue strands lift past eye height and narrow into white sparks.
         val radius = 0.85 - age * 0.036
         val y = base.y + 0.25 + age * 0.14
         val dx = cos(age * 0.45) * radius
